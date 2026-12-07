@@ -66,6 +66,7 @@ Item {
   readonly property string backupPath: backend ? backend.backupPath : ""
   readonly property bool backupBusy: backend ? backend.backupBusy : false
   readonly property string diagnosticsPath: backend ? backend.diagnosticsPath : ""
+  readonly property string error: backend ? backend.error : ""
 
   readonly property bool customEqActive: {
     for (let i = 0; i < gains.length; i++)
@@ -331,6 +332,17 @@ Item {
         width: parent.width
         visible: !root.connected
         controls: root
+      }
+
+      Text {
+        width: parent.width
+        textFormat: Text.PlainText
+        wrapMode: Text.WordWrap
+        visible: root.connected && root.error !== ""
+        text: root.error
+        color: root.urgent
+        font.family: Style.font.family
+        font.pixelSize: Style.font.caption
       }
 
       Row {

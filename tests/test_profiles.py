@@ -110,6 +110,18 @@ class ProfileStoreTests(unittest.TestCase):
         self.assertFalse(self.store.delete("AA:BB:CC:DD:EE:FF", "Music"))
         self.assertEqual(self.store.state("AA:BB:CC:DD:EE:FF")["profileNames"], [])
 
+    def test_get_reads_a_profile_without_making_it_active(self):
+        one = flyeqd.normalize_profile({"gains": [1]})
+        two = flyeqd.normalize_profile({"gains": [2]})
+        self.store.save("AA:BB:CC:DD:EE:FF", "One", one)
+        self.store.save("AA:BB:CC:DD:EE:FF", "Two", two)
+        self.store.load("AA:BB:CC:DD:EE:FF", "One")
+        before = self.store.state("AA:BB:CC:DD:EE:FF")
+        self.assertEqual(self.store.get("AA:BB:CC:DD:EE:FF", "Two"), two)
+        after = self.store.state("AA:BB:CC:DD:EE:FF")
+        self.assertEqual(after["activeProfile"], "One")
+        self.assertEqual(after["lastProfile"], before["lastProfile"])
+
     def test_remember_tracks_last_without_touching_saved_profiles(self):
         first = flyeqd.normalize_profile({"gains": [1]})
         second = flyeqd.normalize_profile({"gains": [2]})

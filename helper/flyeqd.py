@@ -441,6 +441,15 @@ class ProfileStore:
             self._save()
             return normalize_profile(snapshot)
 
+    def get(self, address: str, name: str) -> dict | None:
+        """Read a saved profile without making it active."""
+        with self.lock:
+            device = self._device(address)
+            if not device:
+                return None
+            snapshot = (device.get("profiles") or {}).get(name)
+            return normalize_profile(snapshot) if snapshot is not None else None
+
     def delete(self, address: str, name: str) -> bool:
         with self.lock:
             device = self._device(address)
@@ -1611,7 +1620,7 @@ class Daemon:
         snapshot = self._snapshot()
         label = name
         if name:
-            stored = self.profiles.load(address, name)
+            stored = self.profiles.get(address, name)
             if stored is None:
                 self.set_error(f"Profile “{name}” was not found.")
                 return
