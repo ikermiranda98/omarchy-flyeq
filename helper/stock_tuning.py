@@ -195,7 +195,8 @@ def target_db(base: StockCurve | None, user: list[airoha_peq.Band]) -> list[floa
 
 def tuned(base: StockCurve | None, user: list[airoha_peq.Band],
           warm_start: list[airoha_peq.Band] | None = None,
-          max_bands: int = airoha_peq.MAX_BANDS) -> list[airoha_peq.Band]:
+          max_bands: int = airoha_peq.MAX_BANDS,
+          cancel=None) -> list[airoha_peq.Band]:
     """Fit factory tuning + the user's bands into at most ``max_bands`` bands."""
     target = target_db(base, user)
     # A warm start converges in ~25 ms in CPython; a cold fit takes ~200 ms.
@@ -224,7 +225,7 @@ def tuned(base: StockCurve | None, user: list[airoha_peq.Band],
         # while costing a quarter of the time, which is what keeps a slider
         # drag responsive.  The cold path still gets the full budget.
         bands = fit(target, max_bands, start=start,
-                    iterations=60 if start is None else 16)
+                    iterations=60 if start is None else 16, cancel=cancel)
         err = rms_error(bands, target)
         if err < best_err:
             best, best_err = bands, err
@@ -266,8 +267,13 @@ def level_matched_master(bands: list[airoha_peq.Band], target: list[float]) -> f
 
 
 def fit(target: list[float], bands: int, start: list[airoha_peq.Band] | None = None,
-        iterations: int = 60) -> list[airoha_peq.Band]:
-    """Levenberg–Marquardt fit of ``target`` with ``bands`` peaking filters."""
+        iterations: int = 60, cancel=None) -> list[airoha_peq.Band]:
+    """Levenberg–Marquardt fit of ``target`` with ``bands`` peaking filters.
+
+    ``cancel`` is polled between iterations: when a newer slider curve is
+    already waiting, spending the rest of the budget on this one only delays
+    the curve the user actually released on.
+    """
     if len(target) != len(GRID):
         raise ValueError("target must be on the fit grid")
     if start is not None and len(start) == bands:
@@ -293,15 +299,23 @@ def fit(target: list[float], bands: int, start: list[airoha_peq.Band] | None = N
     err = sum(v * v for v in r)
     lam = 1e-2
     m = len(p)
+    cancelled = False
     for _ in range(iterations):
+        if cancel is not None and cancel():
+            break
         jac: list[list[float]] = [[] for _ in range(m)]
         for j in range(m - 1):
+            if cancel is not None and cancel():
+                cancelled = True
+                break
             q = list(p)
             q[j] += 1e-4
             band = j // 3
             changed = _band_db(q, band)
             jac[j] = [(changed[f] - per_band[band][f]) / 1e-4 * weights[f]
                       for f in range(k)]
+        if cancelled:
+            break
         jac[m - 1] = list(weights)
         jtj = [[0.0] * m for _ in range(m)]
         jtr = [0.0] * m
@@ -313,6 +327,9 @@ def fit(target: list[float], bands: int, start: list[airoha_peq.Band] | None = N
             jtr[a] = sum(jac[a][f] * r[f] for f in range(k))
         improved = False
         while lam < 1e8:
+            if cancel is not None and cancel():
+                cancelled = True
+                break
             a = [row[:] for row in jtj]
             for i in range(m):
                 a[i][i] *= 1 + lam
@@ -327,7 +344,7 @@ def fit(target: list[float], bands: int, start: list[airoha_peq.Band] | None = N
                 improved = gain > 1e-5
                 break
             lam *= 4
-        if not improved or err < 1e-6:
+        if cancelled or not improved or err < 1e-6:
             break
     return [_clamp_band(airoha_peq.Band(
         hz=round(10 ** p[3 * i] * 10) / 10,

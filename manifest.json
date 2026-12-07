@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "iker.flyeq",
   "name": "FlyEQ",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "author": "ikermiranda98",
   "homepage": "https://github.com/ikermiranda98/omarchy-flyeq",
   "description": "Battery, noise control, a live 10-band EQ and per-device profiles for Airoha AB157x earbuds",

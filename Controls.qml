@@ -121,9 +121,12 @@ Item {
         root.eqInFlight = false
         eqAckTimer.stop()
       }
-      // Keep the sliders authoritative while a newer curve is still queued.
-      // Otherwise the echo of an older frame would pull them back mid-drag.
-      if (!root.eqInFlight && !root.eqPending) {
+      // Hand the sliders back to the backend only when the echo is for the
+      // newest curve we sent. A state that still carries an older sequence is
+      // a leftover frame; applying its eq would yank the knob away from where
+      // the mouse was released.
+      if (!root.dragging && !root.eqInFlight && !root.eqPending
+          && root.backend && root.backend.eqSeq >= root.eqSeq) {
         root.localEdit = false
         syncTimer.stop()
       }
@@ -163,14 +166,22 @@ Item {
     return map[eqBase] !== undefined ? map[eqBase] : eqBase
   }
 
-  function pushEq() {
+  function pushEq(final) {
     if (!backend || !connected)
       return
+    // Until the helper echoes this curve, the slider's local value is the
+    // truth.  Keeping the flag set on every interaction stops a late echo of
+    // an older frame from pulling the knob back after the mouse is released.
+    localEdit = true
     if (gains.join(",") === lastEqSent) {
       eqPending = false
+      // That exact curve is already on the wire (or applied). There is no
+      // echo left to wait for, so let the backend own the value again.
+      if (!eqInFlight)
+        localEdit = false
       return
     }
-    if (eqInFlight) {
+    if (eqInFlight && !final) {
       // Keep just this newest curve; the tick below sends it as soon as the
       // helper acknowledges the frame already on the wire.
       eqPending = true
@@ -178,6 +189,9 @@ Item {
         sendTimer.start()
       return
     }
+    // A release preempts the frame in flight: the helper abandons that fit
+    // and applies this one, so the last value is heard ~0.3 s after letting
+    // go instead of behind the previous intermediate curve.
     var bands = []
     for (let i = 0; i < freqs.length; i++)
       bands.push({ "hz": freqs[i], "gain": gains[i], "q": 2 })
@@ -185,15 +199,15 @@ Item {
     eqPending = false
     eqInFlight = true
     eqSeq += 1
-    localEdit = true
     syncTimer.restart()
     eqAckTimer.restart()
-    backend.setEq(bands, 0, eqSeq)
+    backend.setEq(bands, 0, eqSeq, !!final)
   }
 
   function schedulePush() {
     if (!backend || !connected)
       return
+    localEdit = true
     eqPending = true
     // The first move goes out immediately (that is what makes the slider feel
     // attached to the sound); the timer then keeps only the latest value.
@@ -204,6 +218,7 @@ Item {
   }
 
   function beginEdit(index) {
+    localEdit = true
     if (index >= 0)
       selectedBand = index
     undoStack = undoStack.concat([gains.slice()])
@@ -215,6 +230,7 @@ Item {
   }
 
   function setGain(index, value) {
+    localEdit = true
     var next = gains.slice()
     next[index] = Math.round(Math.max(-12, Math.min(12, Number(value) || 0)) * 10) / 10
     gains = next
@@ -331,7 +347,16 @@ Item {
   Timer {
     id: syncTimer
     interval: 1200
-    onTriggered: root.localEdit = false
+    onTriggered: {
+      // Never hand the value back to the backend while the user is still
+      // holding the knob or a curve is queued; a slow frame would otherwise
+      // snap the slider to the previous value.
+      if (root.dragging || root.eqInFlight || root.eqPending) {
+        restart()
+        return
+      }
+      root.localEdit = false
+    }
   }
 
   Flickable {

@@ -1,3 +1,4 @@
+import math
 import pathlib
 import sys
 import unittest
@@ -6,6 +7,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "helper"))
 
 import airoha_peq  # noqa: E402
+import stock_tuning  # noqa: E402
 
 
 FREQS = (32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000)
@@ -45,6 +47,20 @@ class ResponseCacheTests(unittest.TestCase):
         airoha_peq._response_cache.clear()
         cold = airoha_peq.realtime_payload(curve(-2.0), 0.0)
         self.assertEqual(warm, cold)
+
+
+class CancellationTests(unittest.TestCase):
+    def test_a_cancelled_fit_still_returns_a_usable_curve(self):
+        # A release arrived while the previous curve was fitting; the helper
+        # discards this result, but it must not raise or return partial data.
+        target = [0.0] * len(stock_tuning.GRID)
+        bands = stock_tuning.fit(target, 10, cancel=lambda: True)
+        self.assertEqual(len(bands), 10)
+        self.assertTrue(all(math.isfinite(b.gain_db) for b in bands))
+
+    def test_tuned_forwards_the_cancel_hook(self):
+        bands = stock_tuning.tuned(None, curve(-1.0), cancel=lambda: True)
+        self.assertEqual(len(bands), 10)
 
 
 if __name__ == "__main__":

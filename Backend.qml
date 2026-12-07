@@ -83,7 +83,7 @@ Item {
   function setPreset(index) { send({ "cmd": "preset", "index": index }) }
   function selectGroup(index) { send({ "cmd": "group", "index": index }) }
   function setOption(setting, value) { send({ "cmd": "option", "setting": setting, "value": value }) }
-  function setEq(bands, masterGain, seq) { send({ "cmd": "eq", "bands": bands, "master": masterGain || 0, "seq": seq || 0 }) }
+  function setEq(bands, masterGain, seq, final) { send({ "cmd": "eq", "bands": bands, "master": masterGain || 0, "seq": seq || 0, "final": !!final }) }
   function flat() { send({ "cmd": "flat" }) }
   function reidentify() { send({ "cmd": "identity" }) }
   function saveDiagnostics() { send({ "cmd": "diagnostics" }) }

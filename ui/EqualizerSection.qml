@@ -185,18 +185,23 @@ Column {
                 root.controls.schedulePush()
             }
           }
-          onReleased: {
+          onReleased: function(mouse) {
             band.held = false
             if (root.controls) {
+              // Apply the exact release position, not whatever the last move
+              // event delivered.
+              band.setFromY(mouse.y + band.trackTop - Style.space(4))
+              root.controls.pushEq(true)
+              root.controls.localEdit = true
               root.controls.dragging = false
-              root.controls.pushEq()
             }
           }
           onCanceled: {
             band.held = false
             if (root.controls) {
+              root.controls.pushEq(true)
+              root.controls.localEdit = true
               root.controls.dragging = false
-              root.controls.pushEq()
             }
           }
           onDoubleClicked: {

@@ -55,6 +55,7 @@ import copy
 import json
 import math
 import os
+import queue
 import re
 import socket
 import subprocess
@@ -765,6 +766,15 @@ class Daemon:
         self._metrics_lock = threading.Lock()
         self._metrics_at = 0.0
         self._backup_busy = False
+        # Slider curves are coalesced while one is fitting: the newest one is
+        # kept and the stale fit is aborted, so a released knob is not stuck
+        # behind an intermediate frame.
+        self._commands: queue.Queue = queue.Queue()
+        self._eq_lock = threading.Lock()
+        self._eq_newest: dict | None = None
+        self._eq_read_order = 0
+        self._cmd_order = 0
+        self._handled_order = 0
 
     # -- state -------------------------------------------------------------
 
@@ -1338,7 +1348,8 @@ class Daemon:
         self._send(race.build_set_noise(mode), noise=mode)
         self._remember()
 
-    def _apply_eq(self, user: list[airoha_peq.Band], trim: float = 0.0
+    def _apply_eq(self, user: list[airoha_peq.Band], trim: float = 0.0,
+                  cancel=None
                   ) -> tuple[list[airoha_peq.Band], float, object]:
         """Fit factory base + user bands; without a base, send the user bands."""
         group = self.state.get("group")
@@ -1364,7 +1375,8 @@ class Daemon:
         base = self._ensure_stock(group) if group is not None else None
         warm = self._warm_fit.get(group)
         if base is not None:
-            fitted = stock_tuning.tuned(base, user, warm_start=warm)
+            fitted = stock_tuning.tuned(base, user, warm_start=warm,
+                                        cancel=cancel)
             target = stock_tuning.target_db(base, user)
             master = stock_tuning.level_matched_master(fitted, target)
         else:
@@ -1433,7 +1445,7 @@ class Daemon:
         self.set_eq(self._last_user_bands, 0.0)
 
     def set_eq(self, bands: list[dict], master: float = 0.0,
-               seq: int = 0) -> None:
+               seq: int = 0, rev: int | None = None) -> None:
         clean = _bands_on_grid(bands[: airoha_peq.MAX_BANDS])
         self._last_user_bands = clean
         self._custom_dirty = any(abs(b["gain"]) > 0.001 for b in clean)
@@ -1444,9 +1456,20 @@ class Daemon:
             self._publish_curve(None, [airoha_peq.Band(
                 hz=b["hz"], gain_db=b["gain"], q=b["q"]) for b in clean])
             return
+        # Only a newer curve cancels this fit; a status or settings read that
+        # happens to arrive meanwhile must not drop the user's frame.
+        cancel = (lambda: self._eq_read_order > rev) if rev is not None else None
         try:
             parsed = [airoha_peq.Band(hz=b["hz"], gain_db=b["gain"], q=b["q"]) for b in clean]
-            fitted, matched, base = self._apply_eq(parsed, min(0.0, master))
+            fitted, matched, base = self._apply_eq(parsed, min(0.0, master),
+                                                   cancel=cancel)
+            if cancel is not None and cancel():
+                # A newer curve is already waiting. Do not spend the rest of
+                # the work (or a frame) on this stale one, but echo its
+                # sequence so the card releases the gate and sends the newest
+                # curve now instead of after the timeout.
+                self.publish(eqSeq=seq)
+                return
             airoha_peq.validate(fitted, matched)
             frame = race.build_peq_realtime(airoha_peq, fitted, matched)
         except ValueError as e:
@@ -1455,11 +1478,15 @@ class Daemon:
         fit_error = ""
         if self._chip_verified() and self._ensure_stock(self.state.get("group", -1)) is None:
             fit_error = "factory-curve-unreadable"
+        self._publish_curve(base, parsed)
+        self._send(frame)
+        # Echo the sequence only once the fit is done and the frame is on the
+        # wire. Publishing it before the fit made the card believe every move
+        # was acknowledged at once, so a drag queued every intermediate curve
+        # and the helper replayed them after the mouse was released.
         self.publish(eq=clean, master=matched, eqSeq=seq,
                      eqBase=self._base_label(self.state.get("group")),
                      eqFitError=fit_error, eqRejected=False)
-        self._publish_curve(base, parsed)
-        self._send(frame)
         self._remember()
 
     def set_option(self, setting: int, value: int) -> None:
@@ -1883,7 +1910,7 @@ class Daemon:
                 seq = int(cmd.get("seq") or 0)
             except (TypeError, ValueError):
                 seq = 0
-            self.set_eq(bands, master, seq)
+            self.set_eq(bands, master, seq, rev=cmd.get("__order"))
         elif name == "flat":
             self.set_eq(FLAT_BANDS)
         elif name == "quit":
@@ -1891,8 +1918,13 @@ class Daemon:
         else:
             self.set_error(f"unknown command {name!r}")
 
-    def run(self) -> None:
-        self.start()
+    def _read_commands(self) -> None:
+        """Read stdin off the control thread so a newer curve can cancel a fit.
+
+        Slider curves are held in a one-slot mailbox: while one is being
+        fitted, every later one replaces the previous, which is what keeps a
+        drag from replaying intermediate curves after the mouse is released.
+        """
         for line in sys.stdin:
             line = line.strip()
             if not line:
@@ -1900,12 +1932,56 @@ class Daemon:
             try:
                 cmd = json.loads(line)
             except ValueError:
-                self.set_error("bad JSON")
+                with self._eq_lock:
+                    self._cmd_order += 1
+                    order = self._cmd_order
+                self._commands.put({"cmd": "__bad-json", "__order": order})
                 continue
-            if isinstance(cmd, dict):
-                self.handle(cmd)
+            if not isinstance(cmd, dict):
+                continue
+            with self._eq_lock:
+                self._cmd_order += 1
+                cmd["__order"] = self._cmd_order
+                if cmd.get("cmd") == "eq":
+                    self._eq_newest = cmd
+                    self._eq_read_order = cmd["__order"]
+            if cmd.get("cmd") == "eq":
+                # Wake the control loop even when it is idle.
+                self._commands.put({"cmd": "__wake"})
+            else:
+                self._commands.put(cmd)
+
+    def _take_curve(self) -> dict | None:
+        with self._eq_lock:
+            cmd = self._eq_newest
+            self._eq_newest = None
+        if cmd is None or int(cmd.get("__order") or 0) <= self._handled_order:
+            return None
+        return cmd
+
+    def run(self) -> None:
+        self.start()
+        threading.Thread(target=self._read_commands, name="stdin",
+                         daemon=True).start()
+        while not self._quit:
+            try:
+                cmd = self._commands.get(timeout=0.2)
+            except queue.Empty:
+                cmd = None
+            if cmd is not None and cmd.get("cmd") != "__wake":
+                if cmd.get("cmd") == "__bad-json":
+                    self.set_error("bad JSON")
+                else:
+                    self.handle(cmd)
+                self._handled_order = max(self._handled_order,
+                                          int(cmd.get("__order") or 0))
             if self._quit:
                 break
+            curve = self._take_curve()
+            if curve is not None:
+                self.handle(curve)
+                self._handled_order = max(self._handled_order,
+                                          int(curve.get("__order") or 0))
         self.stop()
 
 
