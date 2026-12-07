@@ -192,7 +192,6 @@ Column {
               // event delivered.
               band.setFromY(mouse.y + band.trackTop - Style.space(4))
               root.controls.pushEq(true)
-              root.controls.localEdit = true
               root.controls.dragging = false
             }
           }
@@ -200,7 +199,6 @@ Column {
             band.held = false
             if (root.controls) {
               root.controls.pushEq(true)
-              root.controls.localEdit = true
               root.controls.dragging = false
             }
           }
