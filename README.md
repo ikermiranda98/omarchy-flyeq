@@ -41,8 +41,9 @@ EQ coefficients come from [FlyEQ](https://github.com/janhurn9400/FlyEQ)
 - **Sharing.** Copy a compact `flyeq1:` code to the clipboard, paste one back,
   or export/import the profile as a file. Raw profile JSON is accepted too.
 - **Connection clarity.** The card shows model, chip, firmware, address,
-  codec, signal quality and whether audio is actually streaming, with a
-  reconnect button and a device picker when detection is ambiguous.
+  codec, signal (when BlueZ reports it) and whether audio is actually
+  streaming, with a reconnect button and a device picker when detection is
+  ambiguous.
 - **Omarchy integration.** Low-battery notifications use
   `omarchy notification send`; noise-mode changes show a short
   `omarchy osd` message. Both can be turned off.

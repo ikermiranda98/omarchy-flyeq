@@ -2,6 +2,7 @@ import pathlib
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "helper"))
@@ -139,6 +140,60 @@ class ProfileStoreTests(unittest.TestCase):
             self.store.save("AA:BB:CC:DD:EE:FF", "   ", snapshot)
         with self.assertRaises(ValueError):
             self.store.save("AA:BB:CC:DD:EE:FF", "bad\x01name", snapshot)
+
+
+class NotificationTests(unittest.TestCase):
+    def test_omarchy_notification_uses_a_numeric_replace_id(self):
+        daemon = flyeqd.Daemon(demo=False, notify=True, osd=False)
+        with mock.patch.object(flyeqd.subprocess, "Popen") as popen:
+            daemon._notify("FlyEQ", "body", "normal",
+                           flyeqd.NOTIFY_ID_BATTERY["left"])
+            cmd = popen.call_args.args[0]
+        self.assertIn("-r", cmd)
+        self.assertEqual(cmd[cmd.index("-r") + 1], "7311")
+        self.assertIn("--exec", cmd)
+        self.assertIn("omarchy-shell", cmd)
+
+    def test_low_battery_triggers_one_notification_per_side(self):
+        daemon = flyeqd.Daemon(demo=False, notify=True, osd=False)
+        with mock.patch.object(flyeqd.subprocess, "Popen") as popen:
+            daemon._check_battery({
+                "left": 9, "right": 90,
+                "leftCharging": False, "rightCharging": False,
+            })
+            daemon._check_battery({
+                "left": 8, "right": 90,
+                "leftCharging": False, "rightCharging": False,
+            })
+            commands = [call.args[0] for call in popen.call_args_list]
+        # Going from 9 % to 8 % is the same warning, so it is replaced rather
+        # than announced again.
+        self.assertEqual(len(commands), 1)
+        cmd = commands[0]
+        self.assertEqual(cmd[cmd.index("-r") + 1], "7311")
+        self.assertIn("critical", cmd)
+
+
+class MetricsTests(unittest.TestCase):
+    def test_codec_is_read_from_the_pipewire_sink(self):
+        daemon = flyeqd.Daemon(demo=False, notify=False, osd=False)
+        daemon.state["connected"] = True
+        daemon.state["address"] = "AA:BB:CC:DD:EE:FF"
+        daemon._metrics_at = 0.0
+        sinks = (
+            'Name: bluez_output.AA_BB_CC_DD_EE_FF.1\n'
+            '\tProperties:\n'
+            '\t\tapi.bluez5.codec = "aac"\n\n'
+        )
+
+        def fake_run(cmd, **kwargs):
+            out = sinks if cmd[0] == "pactl" else ""
+            return flyeqd.subprocess.CompletedProcess(cmd, 0, out, "")
+
+        with mock.patch.object(flyeqd.subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(flyeqd, "emit"):
+            daemon._read_metrics()
+        self.assertEqual(daemon.state["codec"], "AAC")
 
 
 if __name__ == "__main__":

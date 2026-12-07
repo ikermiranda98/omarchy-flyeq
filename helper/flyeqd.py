@@ -105,6 +105,9 @@ NOISE_LABELS = {
     "transparency": "Transparency",
     "adaptive": "Adaptive",
 }
+# Stable numeric IDs let a later low/critical warning replace the earlier one.
+# `omarchy notification send -r` requires a number, not a string tag.
+NOTIFY_ID_BATTERY = {"left": 7311, "right": 7312}
 
 NVKEY_CHIP = 0x1002
 NVKEY_FIRMWARE = 0xFC06
@@ -913,18 +916,17 @@ class Daemon:
     # -- notifications / OSD ----------------------------------------------
 
     def _notify(self, headline: str, body: str, urgency: str = "normal",
-                tag: str = "") -> None:
+                replace_id: int | None = None) -> None:
         if not self.notify:
             return
         cmd = ["omarchy", "notification", "send", "--app-name", "FlyEQ",
                "-u", urgency]
-        if tag:
-            cmd += ["-r", tag]
+        if replace_id is not None:
+            cmd += ["-r", str(replace_id)]
         cmd += [headline, body]
-        if tag:
-            # Clicking the notification opens the same card the bar widget
-            # shows; notifications are a nudge, not a second control path.
-            cmd += ["--exec", "omarchy-shell", "iker.flyeq", "toggle"]
+        # Clicking the notification opens the same card the bar widget shows;
+        # notifications are a nudge, not a second control path.
+        cmd += ["--exec", "omarchy-shell", "iker.flyeq", "toggle"]
         try:
             subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL, start_new_session=True)
@@ -965,13 +967,13 @@ class Daemon:
                 label = "Left" if side == "left" else "Right"
                 self._notify("FlyEQ · low battery",
                              f"{label} earbud at {level}%", "critical",
-                             f"flyeq-battery-{side}")
+                             NOTIFY_ID_BATTERY[side])
             elif level <= 20 and mark > 20:
                 self._low_marks[side] = 20
                 label = "Left" if side == "left" else "Right"
                 self._notify("FlyEQ · battery",
                              f"{label} earbud at {level}%", "normal",
-                             f"flyeq-battery-{side}")
+                             NOTIFY_ID_BATTERY[side])
             elif level > 28 and mark <= 20:
                 self._low_marks.pop(side, None)
 
@@ -986,17 +988,18 @@ class Daemon:
         address = str(self.state.get("address") or self.address or "")
         codec = ""
         try:
-            p = subprocess.run(["pactl", "list", "cards"], capture_output=True,
+            # The codec lives on the PipeWire sink, not on the card.
+            p = subprocess.run(["pactl", "list", "sinks"], capture_output=True,
                                text=True, timeout=2.0, check=False)
-            wanted = "bluez_card." + address.replace(":", "_").lower()
-            block = ""
-            for part in (p.stdout or "").split("\n\n"):
-                if wanted in part.lower():
-                    block = part
-                    break
-            m = re.search(r'api\.bluez5\.codec\s*=\s*"([^"]+)"', block)
-            if m:
-                codec = m.group(1).upper()
+            wanted = "bluez_output." + address.replace(":", "_").lower()
+            if address:
+                for part in (p.stdout or "").split("\n\n"):
+                    if wanted not in part.lower():
+                        continue
+                    m = re.search(r'api\.bluez5\.codec\s*=\s*"([^"]+)"', part)
+                    if m:
+                        codec = m.group(1).upper()
+                        break
         except (OSError, subprocess.TimeoutExpired):
             pass
         rssi = None
