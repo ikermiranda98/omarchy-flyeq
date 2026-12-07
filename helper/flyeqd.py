@@ -1803,6 +1803,10 @@ class Daemon:
     # -- stdin loop --------------------------------------------------------
 
     def handle(self, cmd: dict) -> None:
+        # A new command clears the previous failure; if this one fails too,
+        # set_error publishes a fresh message.
+        if self.state.get("error"):
+            self.publish(error="")
         name = cmd.get("cmd")
         if name == "connect":
             self.connect(str(cmd.get("address") or ""))
