@@ -97,7 +97,7 @@
   "profiles.import": "Import",
   "device.codec": "Codec",
   "device.signal": "Signal",
-  "device.stream": "Stream",
+  "device.stream": "PC stream",
   "device.playing": "Playing",
   "device.idle": "Idle",
   "device.backup": "Back up device data",
