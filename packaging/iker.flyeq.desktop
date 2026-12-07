@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=FlyEQ
+GenericName=Earbud Equalizer
+Comment=Battery, noise control and a live equalizer for Airoha AB157x earbuds
+Exec=omarchy-shell iker.flyeq toggle
+Icon=iker.flyeq
+Terminal=false
+Categories=AudioVideo;Audio;
+Keywords=earbuds;headphones;equalizer;EQ;ANC;Airoha;FlyCC;
+StartupNotify=false
