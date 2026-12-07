@@ -50,7 +50,8 @@ EQ coefficients come from [FlyEQ](https://github.com/janhurn9400/FlyEQ)
   identity and factory-curve NVKEYs and writes them to
   `~/.config/flyeq/backups/`. It never writes to the earbuds.
 - **Demo mode.** The `FlyEQ (demo)` launcher entry and
-  `omarchy-shell iker.flyeq demo` run the full interface against fake data.
+  `omarchy-shell iker.flyeq demo` run the full interface against fake data,
+  with three seeded profiles (Music, Podcast, Commute) and no Bluetooth.
 - "Save diagnostics" writes state + recent helper log to
   `~/.cache/flyeq/diagnostics-*.json`, with MAC addresses, device names and
   `$HOME` redacted by default.
@@ -174,6 +175,7 @@ omarchy-shell iker.flyeq exitDemo
 | Path | Contents |
 | --- | --- |
 | `~/.config/flyeq/profiles.json` | Per-device profiles, active profile, auto-apply flag and the last applied snapshot. |
+| `~/.config/flyeq/demo-profiles.json` | Fake profiles seeded by demo mode; never used with real earbuds. |
 | `~/.config/flyeq/exports/` | Profile files written by `Export file`. |
 | `~/.config/flyeq/backups/` | Read-only device backups (identity + factory curves, no writes). |
 | `~/.cache/flyeq/rfcomm.json` | Cached RFCOMM channel and detected device. |
