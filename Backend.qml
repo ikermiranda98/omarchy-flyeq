@@ -1,7 +1,5 @@
 import QtQuick
-import Quickshell
 import Quickshell.Io
-import qs.Commons
 
 // Front end for helper/flyeqd.py: one long-lived Python process that speaks
 // RACE over RFCOMM to the earbuds, and newline-delimited JSON with us.
@@ -12,6 +10,8 @@ Item {
   property bool demo: false
   property string address: ""
   property int channel: 0
+  property bool notifyLowBattery: true
+  property bool osd: true
 
   // Mirror of the daemon's state. `demoActive` and `activeAddress` are what
   // the helper reports, so assigning `demo`/`address` never loops.
@@ -37,6 +37,19 @@ Item {
   property string eqFitError: ""
   property bool eqRejected: false
   property bool audioPlaying: false
+  property string codec: ""
+  property int rssi: 0
+  property var curveHz: []
+  property var curveDb: []
+  property var curveBaseDb: []
+  property var profileNames: []
+  property string activeProfile: ""
+  property bool profileAuto: true
+  property string profileStatus: ""
+  property string exportJson: ""
+  property string exportPath: ""
+  property string backupPath: ""
+  property bool backupBusy: false
   property string diagnosticsPath: ""
   property string error: ""
   property var devices: []
@@ -72,6 +85,16 @@ Item {
   function flat() { send({ "cmd": "flat" }) }
   function reidentify() { send({ "cmd": "identity" }) }
   function saveDiagnostics() { send({ "cmd": "diagnostics" }) }
+  function reconnect() { send({ "cmd": "reconnect" }) }
+  function backupDevice() { send({ "cmd": "backup" }) }
+  function saveProfile(name) { send({ "cmd": "profile-save", "name": name || "" }) }
+  function loadProfile(name) { send({ "cmd": "profile-load", "name": name || "" }) }
+  function deleteProfile(name) { send({ "cmd": "profile-delete", "name": name || "" }) }
+  function setProfileAuto(enabled) { send({ "cmd": "profile-auto", "enabled": !!enabled }) }
+  function exportProfile(name) { send({ "cmd": "profile-export", "name": name || "" }) }
+  function importProfileText(text) { send({ "cmd": "profile-import", "text": text || "" }) }
+  function copyProfile() { send({ "cmd": "profile-copy" }) }
+  function pasteProfile() { send({ "cmd": "profile-paste" }) }
 
   function restart() {
     root.wantRunning = false
@@ -126,6 +149,19 @@ Item {
     root.eqFitError = message.eqFitError || ""
     root.eqRejected = !!message.eqRejected
     root.audioPlaying = !!message.audioPlaying
+    root.codec = message.codec || ""
+    root.rssi = Number(message.rssi) || 0
+    root.curveHz = message.curveHz || []
+    root.curveDb = message.curveDb || []
+    root.curveBaseDb = message.curveBaseDb || []
+    root.profileNames = message.profileNames || []
+    root.activeProfile = message.activeProfile || ""
+    root.profileAuto = message.profileAuto === undefined ? true : !!message.profileAuto
+    root.profileStatus = message.profileStatus || ""
+    root.exportJson = message.exportJson || ""
+    root.exportPath = message.exportPath || ""
+    root.backupPath = message.backupPath || ""
+    root.backupBusy = !!message.backupBusy
     root.diagnosticsPath = message.diagnosticsPath || ""
     root.error = message.error || ""
     root.stateReceived()
@@ -133,6 +169,8 @@ Item {
 
   onDemoChanged: restart()
   onAddressChanged: restart()
+  onNotifyLowBatteryChanged: restart()
+  onOsdChanged: restart()
 
   Component.onCompleted: helper.running = true
 
@@ -150,6 +188,10 @@ Item {
         argv.push("--channel")
         argv.push(String(root.channel))
       }
+      if (!root.notifyLowBattery)
+        argv.push("--no-notify")
+      if (!root.osd)
+        argv.push("--no-osd")
       return argv
     }
     stdinEnabled: true

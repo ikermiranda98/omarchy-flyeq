@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=FlyEQ (demo)
+GenericName=Earbud Equalizer Demo
+Comment=Preview FlyEQ with fake earbud data, no Bluetooth
+Exec=omarchy-shell iker.flyeq demo
+Icon=iker.flyeq
+Terminal=false
+Categories=AudioVideo;Audio;
+Keywords=earbuds;headphones;equalizer;EQ;ANC;Airoha;FlyCC;demo;
+StartupNotify=false

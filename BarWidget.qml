@@ -14,11 +14,17 @@ BarWidget {
   property bool demo: settings && settings.demo === true
   property string address: settings && settings.address ? String(settings.address) : ""
   property int channel: settings && settings.channel ? Number(settings.channel) : 0
+  property bool notifyLowBattery: setting("notifyLowBattery", true)
+  property bool osd: setting("osd", true)
+  property string barLabel: String(setting("barLabel", "percent"))
+
+  // The launcher's "FlyEQ (demo)" entry uses this without touching shell.json.
+  property bool demoPreview: false
 
   property bool popupOpen: false
 
-  readonly property var battery: backend.battery
-  readonly property bool connected: backend.connected
+  readonly property var battery: daemon.battery
+  readonly property bool connected: daemon.connected
   readonly property int level: {
     if (!battery)
       return -1
@@ -35,7 +41,7 @@ BarWidget {
     if (popupOpen)
       return
     popupOpen = true
-    backend.listDevices()
+    daemon.listDevices()
   }
 
   function toggle() { togglePopup() }
@@ -43,7 +49,40 @@ BarWidget {
   function togglePopup() {
     popupOpen = !popupOpen
     if (popupOpen)
-      backend.listDevices()
+      daemon.listDevices()
+  }
+
+  function startDemo() {
+    demoPreview = true
+    popupOpen = true
+    Qt.callLater(function() { daemon.listDevices() })
+  }
+
+  function exitDemo() {
+    demoPreview = false
+  }
+
+  function cycleNoise() {
+    var order = ["anc", "transparency", "off", "adaptive"]
+    var index = order.indexOf(daemon.noise)
+    daemon.setNoise(order[(index + 1) % order.length])
+  }
+
+  function barText() {
+    if (!connected)
+      return "󱡏"
+    var mode = barLabel
+    if (mode === "icon")
+      return "󱡏"
+    if (mode === "lr" && battery)
+      return "󱡏 " + Commons.I18n.formatNumber(battery.left) + "/"
+             + Commons.I18n.formatNumber(battery.right)
+    if (mode === "low")
+      return level >= 0 && level <= 20
+        ? "󱡏 " + Commons.I18n.formatNumber(level) + " %" : "󱡏"
+    if (level >= 0)
+      return "󱡏 " + Commons.I18n.formatNumber(level) + " %"
+    return "󱡏"
   }
 
   visible: true
@@ -54,34 +93,39 @@ BarWidget {
 
   // `qs ipc call iker.flyeq open|close|toggle|connect` and the shell's
   // summon/hide routing both land here.
-  ShellIpc {
+  Commons.ShellIpc {
     target: "iker.flyeq"
 
     function open() { root.open() }
     function close() { root.close() }
     function toggle() { root.toggle() }
-    function connect() { backend.connectDevice("") }
-    function disconnect() { backend.disconnectDevice() }
-    function refresh() { backend.refresh() }
+    function connect() { daemon.connectDevice("") }
+    function disconnect() { daemon.disconnectDevice() }
+    function refresh() { daemon.refresh() }
+    function demo() { root.startDemo() }
+    function exitDemo() { root.exitDemo() }
+    function reconnect() { daemon.reconnect() }
   }
 
   Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
 
   Backend {
-    id: backend
-    demo: root.demo
+    id: daemon
+    demo: root.demo || root.demoPreview
     address: root.address
     channel: root.channel
+    notifyLowBattery: root.notifyLowBattery
+    osd: root.osd
   }
 
   // Auto-connect only when the tune-up asks for it, so starting the shell
   // does not page the earbuds behind the user's back.
   Connections {
-    target: backend
+    target: daemon
     function onReadyChanged() {
-      if (backend.ready && root.settings && root.settings.autoConnect === true
-          && !backend.connected && !backend.demo)
-        backend.connectDevice(root.address)
+      if (daemon.ready && root.settings && root.settings.autoConnect === true
+          && !daemon.connected && !daemon.demo)
+        daemon.connectDevice(root.address)
     }
   }
 
@@ -89,25 +133,25 @@ BarWidget {
     id: button
     anchors.fill: parent
     bar: root.bar
-    text: {
-      if (root.bar && root.bar.vertical)
-        return "󱡏"
-      if (root.connected && root.level >= 0)
-        return "󱡏 " + Commons.I18n.formatNumber(root.level) + " %"
-      return "󱡏"
-    }
+    text: root.bar && root.bar.vertical ? "󱡏" : root.barText()
     centerFigures: false
     tooltipText: {
       if (!root.connected)
         return strings.t("tooltip.off")
-      var parts = [backend.deviceName || strings.t("title")]
+      var parts = [daemon.deviceName || strings.t("title")]
       if (root.battery)
         parts.push("L " + root.battery.left + " % · R " + root.battery.right + " %")
+      if (daemon.codec)
+        parts.push(daemon.codec)
+      if (daemon.rssi)
+        parts.push(daemon.rssi + " dBm")
       return parts.join(" · ")
     }
     onPressed: function(mouseButton) {
       if (mouseButton === Qt.RightButton && root.connected)
-        backend.setNoise(backend.noise === "anc" ? "off" : "anc")
+        daemon.setNoise(daemon.noise === "anc" ? "off" : "anc")
+      else if (mouseButton === Qt.MiddleButton && root.connected)
+        root.cycleNoise()
       else
         root.togglePopup()
     }
@@ -125,7 +169,9 @@ BarWidget {
     Controls {
       id: controls
       width: parent.width
-      backend: backend
+      backend: daemon
+      onRequestDemo: root.startDemo()
+      onRequestExitDemo: root.exitDemo()
     }
   }
 }

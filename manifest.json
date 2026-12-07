@@ -2,15 +2,19 @@
   "schemaVersion": 1,
   "id": "iker.flyeq",
   "name": "FlyEQ",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "author": "ikermiranda98",
   "homepage": "https://github.com/ikermiranda98/omarchy-flyeq",
-  "description": "Battery, noise control and a real EQ for Airoha AB157x earbuds",
-  "kinds": ["bar-widget"],
-  "entryPoints": { "barWidget": "BarWidget.qml" },
+  "description": "Battery, noise control, a live 10-band EQ and per-device profiles for Airoha AB157x earbuds",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
   "barWidget": {
     "displayName": "FlyEQ",
-    "description": "Battery, noise control and a real EQ for Airoha AB157x earbuds",
+    "description": "Battery, noise control, a live 10-band EQ and per-device profiles for Airoha AB157x earbuds",
     "category": "Audio",
     "allowMultiple": false,
     "defaultSection": "right"

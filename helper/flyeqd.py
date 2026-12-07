@@ -19,6 +19,17 @@ Commands (one JSON object per line):
   {"cmd":"flat"}                    neutralise the live EQ
   {"cmd":"identity"}                re-read chip, firmware and device name
   {"cmd":"diagnostics"}             write state + recent log to ~/.cache/flyeq
+  {"cmd":"reconnect"}               retry the RACE channel
+  {"cmd":"profile-list"}            list saved profiles for this device
+  {"cmd":"profile-save","name":"…"} save the current base/curve/noise as a profile
+  {"cmd":"profile-load","name":"…"} apply a saved profile
+  {"cmd":"profile-delete","name":"…"} delete a saved profile
+  {"cmd":"profile-auto","enabled":true} re-apply the last state on connect
+  {"cmd":"profile-export","name":"…"} write + copy a share code for a profile
+  {"cmd":"profile-import","text":"…"} import a share code or raw profile JSON
+  {"cmd":"profile-copy"}            copy the current state as a share code
+  {"cmd":"profile-paste"}           import a share code from the clipboard
+  {"cmd":"backup"}                  read-only backup of NVKEYs to ~/.config/flyeq
   {"cmd":"quit"}                    exit
 
 Events:
@@ -38,9 +49,11 @@ https://github.com/janhurn9400/FlyEQ
 from __future__ import annotations
 
 import argparse
+import base64
 import collections
-import errno
+import copy
 import json
+import math
 import os
 import re
 import socket
@@ -48,6 +61,7 @@ import subprocess
 import sys
 import threading
 import time
+import zlib
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -57,10 +71,40 @@ import race  # noqa: E402
 import sdp  # noqa: E402
 import stock_tuning  # noqa: E402
 
-VERSION = "0.1"
+VERSION = "2.0.0"
 SPP_UUID = "00000000-0000-0000-0099-aabbccddeeff"
 SPP_UUID16 = "00001101-0000-1000-8000-00805f9b34fb"
-CACHE_FILE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "flyeq" / "rfcomm.json"
+CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "flyeq"
+CACHE_FILE = CACHE_DIR / "rfcomm.json"
+CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "flyeq"
+PROFILES_FILE = CONFIG_DIR / "profiles.json"
+EXPORT_DIR = CONFIG_DIR / "exports"
+BACKUP_DIR = CONFIG_DIR / "backups"
+
+# Display grid for the curve graph: 48 log-spaced points, 20 Hz … 20 kHz.
+CURVE_HZ = [20.0 * (1000.0 ** (i / 47.0)) for i in range(48)]
+
+# Profiles only carry settings this project is allowed to write.
+PROFILE_OPTION_KEYS = (
+    "ancFilter", "wind", "windSensitivity", "gaming", "wear",
+    "headTracking", "endCall", "conversation",
+)
+PROFILE_SETTING_BY_KEY = {
+    "ancFilter": race.SETTING_ANC_FILTER,
+    "wind": race.SETTING_WIND,
+    "windSensitivity": race.SETTING_WIND_SENSITIVITY,
+    "gaming": race.SETTING_GAMING,
+    "wear": race.SETTING_WEAR,
+    "headTracking": race.SETTING_HEAD_TRACKING,
+    "endCall": race.SETTING_END_CALL,
+    "conversation": race.SETTING_CONVERSATION,
+}
+NOISE_LABELS = {
+    "off": "Noise control off",
+    "anc": "ANC",
+    "transparency": "Transparency",
+    "adaptive": "Adaptive",
+}
 
 NVKEY_CHIP = 0x1002
 NVKEY_FIRMWARE = 0xFC06
@@ -122,7 +166,306 @@ def clamp(v: float, lo: float, hi: float) -> float:
     return lo if v < lo else hi if v > hi else v
 
 
-# -- BlueZ helpers ------------------------------------------------------------
+# -- profiles / sharing -------------------------------------------------------
+
+def _slug(value: str, fallback: str = "profile") -> str:
+    text = re.sub(r"[^A-Za-z0-9._-]+", "-", (value or "").strip()).strip("-._")
+    return text[:60] or fallback
+
+
+def profile_name(value: str) -> str:
+    name = " ".join(str(value or "").split())
+    if not name:
+        raise ValueError("Profile name is empty")
+    if len(name) > 40:
+        name = name[:40].rstrip()
+    if any(ord(ch) < 32 for ch in name):
+        raise ValueError("Profile name contains control characters")
+    return name
+
+
+def write_json_atomic(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+                   encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _bands_on_grid(bands: list) -> list[dict]:
+    """Map any incoming bands to the ten UI frequencies, missing ones at 0 dB."""
+    parsed = []
+    for b in bands:
+        if not isinstance(b, dict):
+            continue
+        try:
+            parsed.append({
+                "hz": float(b.get("hz", 1000.0)),
+                "gain": clamp(float(b.get("gain", 0.0)), -12.0, 12.0),
+                "q": clamp(float(b.get("q", 2.0)), 0.3, 10.0),
+            })
+        except (TypeError, ValueError):
+            continue
+    out = []
+    for flat in FLAT_BANDS:
+        match = next((b for b in parsed if abs(b["hz"] - flat["hz"]) < 1.0), None)
+        out.append({
+            "hz": flat["hz"],
+            "gain": round(match["gain"], 2) if match else 0.0,
+            "q": round(match["q"], 3) if match else 2.0,
+        })
+    return out
+
+
+def _snapshot_bands(bands: list) -> list[dict]:
+    return _bands_on_grid(bands[:airoha_peq.MAX_BANDS])
+
+
+def normalize_profile(raw: dict) -> dict:
+    """Validate an imported profile and return a safe, flat snapshot."""
+    if isinstance(raw, list):
+        raw = {"gains": raw}
+    if not isinstance(raw, dict):
+        raise ValueError("Profile must be a JSON object")
+    if "profile" in raw and isinstance(raw["profile"], dict):
+        raw = raw["profile"]
+    if "last" in raw and isinstance(raw["last"], dict) and "gains" in raw["last"]:
+        raw = raw["last"]
+    base = raw.get("base")
+    group = None
+    if isinstance(base, dict):
+        try:
+            group = int(base.get("group"))
+        except (TypeError, ValueError):
+            group = None
+    elif isinstance(base, int):
+        group = base
+    if group is not None and not 0 <= group <= 4 + stock_tuning.SLOT_COUNT:
+        group = None
+    gains = raw.get("gains")
+    if not isinstance(gains, list):
+        bands = raw.get("bands")
+        if isinstance(bands, list):
+            gains = bands
+        else:
+            gains = []
+    bands = []
+    for item in gains:
+        if isinstance(item, dict):
+            bands.append(item)
+        elif isinstance(item, (int, float)):
+            bands.append({"hz": FLAT_BANDS[min(len(bands), 9)]["hz"],
+                          "gain": float(item), "q": 2.0})
+    if not bands:
+        bands = [dict(b) for b in FLAT_BANDS]
+    options = raw.get("options") if isinstance(raw.get("options"), dict) else {}
+    clean_options = {}
+    for key in PROFILE_OPTION_KEYS:
+        if key not in options:
+            continue
+        setting = PROFILE_SETTING_BY_KEY.get(key)
+        try:
+            value = int(options[key])
+        except (TypeError, ValueError):
+            continue
+        # An imported profile must never smuggle an undocumented value into
+        # an approved setting write.
+        if setting is None or value not in race.APPROVED_SETTINGS.get(setting, {}):
+            continue
+        clean_options[key] = value
+    noise = str(raw.get("noise") or "")
+    if noise not in race.NOISE_BY_NAME:
+        noise = ""
+    return {
+        "base": {"group": group if group is not None else -1,
+                 "preset": group if group is not None and group < 5 else -1,
+                 "label": "" if group is None else ("factory" if group < 5 else f"custom-{group - 4}")},
+        "gains": _snapshot_bands(bands),
+        "noise": noise,
+        "options": clean_options,
+        "master": round(clamp(float(raw.get("master", 0.0) or 0.0), -12.0, 0.0), 2),
+    }
+
+
+def encode_share(snapshot: dict, name: str) -> str:
+    payload = {"format": "flyeq-profile", "version": 1, "name": name,
+               "profile": normalize_profile(snapshot)}
+    raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    code = base64.urlsafe_b64encode(zlib.compress(raw, 9)).decode("ascii").rstrip("=")
+    return "flyeq1:" + code
+
+
+def decode_share(text: str) -> tuple[str, dict]:
+    value = (text or "").strip()
+    if not value:
+        raise ValueError("Nothing to import")
+    if value.startswith("flyeq1:"):
+        code = value[7:]
+        pad = "=" * (-len(code) % 4)
+        try:
+            raw = zlib.decompress(base64.urlsafe_b64decode(code + pad))
+            payload = json.loads(raw.decode("utf-8"))
+        except (ValueError, zlib.error, UnicodeDecodeError) as exc:
+            raise ValueError(f"Invalid FlyEQ share code: {exc}") from exc
+        if not isinstance(payload, dict):
+            raise ValueError("Invalid share payload")
+        name = str(payload.get("name") or "Imported")
+        return name, normalize_profile(payload.get("profile") or payload)
+    try:
+        payload = json.loads(value)
+    except ValueError as exc:
+        raise ValueError("Paste a FlyEQ share code or profile JSON") from exc
+    if not isinstance(payload, dict):
+        raise ValueError("Profile JSON must be an object")
+    name = str(payload.get("name") or "Imported")
+    return name, normalize_profile(payload.get("profile") or payload)
+
+
+MAC_RE = re.compile(r"\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b")
+
+
+def redact_text(value: str, names: list[str] | None = None) -> str:
+    out = MAC_RE.sub("AA:BB:CC:DD:EE:FF", str(value))
+    for name in sorted((n for n in (names or []) if n and len(n) >= 3),
+                       key=len, reverse=True):
+        out = out.replace(name, "Earbuds")
+    home = str(Path.home())
+    if home and home != "/":
+        out = out.replace(home, "~")
+    return out
+
+
+def redact_obj(value, names: list[str] | None = None):
+    if isinstance(value, dict):
+        return {k: ("<redacted>" if k == "address" else redact_obj(v, names))
+                for k, v in value.items()}
+    if isinstance(value, list):
+        return [redact_obj(v, names) for v in value]
+    if isinstance(value, str):
+        return redact_text(value, names)
+    return value
+
+
+class ProfileStore:
+    """Per-device profiles, persisted in ~/.config/flyeq/profiles.json."""
+
+    def __init__(self, path: Path = PROFILES_FILE):
+        self.path = path
+        self.lock = threading.RLock()
+        self.data = self._load()
+
+    def _load(self) -> dict:
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {"version": 1, "devices": {}}
+        if not isinstance(data, dict) or not isinstance(data.get("devices"), dict):
+            return {"version": 1, "devices": {}}
+        data.setdefault("version", 1)
+        return data
+
+    def _save(self) -> None:
+        write_json_atomic(self.path, self.data)
+
+    def _device(self, address: str, create: bool = False) -> dict | None:
+        key = (address or "").upper()
+        if not key:
+            return None
+        devices = self.data.setdefault("devices", {})
+        device = devices.get(key)
+        if device is None and create:
+            device = {"name": "", "autoApply": True, "active": "",
+                      "last": None, "profiles": {}}
+            devices[key] = device
+        return device
+
+    def names(self, address: str) -> list[str]:
+        with self.lock:
+            device = self._device(address)
+            return sorted((device or {}).get("profiles", {}).keys(),
+                          key=str.casefold)
+
+    def state(self, address: str) -> dict:
+        with self.lock:
+            device = self._device(address) or {}
+            return {
+                "profileNames": sorted((device.get("profiles") or {}).keys(),
+                                       key=str.casefold),
+                "activeProfile": str(device.get("active") or ""),
+                "profileAuto": bool(device.get("autoApply", True)),
+                "lastProfile": copy.deepcopy(device.get("last")),
+            }
+
+    def device_name(self, address: str) -> str:
+        with self.lock:
+            return str((self._device(address) or {}).get("name") or "")
+
+    def remember(self, address: str, name: str, snapshot: dict) -> None:
+        """Track the last sound state for auto-apply, without editing a profile.
+
+        Named profiles only change when the user saves one; an unsaved edit
+        must not silently overwrite the profile that happens to be active,
+        otherwise two profiles could never differ.
+        """
+        if not address:
+            return
+        with self.lock:
+            device = self._device(address, create=True)
+            device["name"] = name or device.get("name", "")
+            device["last"] = normalize_profile(snapshot)
+            self._save()
+
+    def save(self, address: str, name: str, snapshot: dict) -> str:
+        name = profile_name(name)
+        with self.lock:
+            device = self._device(address, create=True)
+            device.setdefault("profiles", {})[name] = normalize_profile(snapshot)
+            device["active"] = name
+            device["last"] = normalize_profile(snapshot)
+            self._save()
+        return name
+
+    def load(self, address: str, name: str) -> dict | None:
+        with self.lock:
+            device = self._device(address)
+            if not device:
+                return None
+            snapshot = (device.get("profiles") or {}).get(name)
+            if snapshot is None:
+                return None
+            device["active"] = name
+            device["last"] = normalize_profile(snapshot)
+            self._save()
+            return normalize_profile(snapshot)
+
+    def delete(self, address: str, name: str) -> bool:
+        with self.lock:
+            device = self._device(address)
+            if not device:
+                return False
+            deleted = (device.get("profiles") or {}).pop(name, None) is not None
+            if device.get("active") == name:
+                device["active"] = ""
+            if deleted:
+                self._save()
+            return deleted
+
+    def set_auto(self, address: str, enabled: bool) -> None:
+        with self.lock:
+            device = self._device(address, create=True)
+            device["autoApply"] = bool(enabled)
+            self._save()
+
+    def set_active(self, address: str, name: str) -> None:
+        with self.lock:
+            device = self._device(address, create=True)
+            device["active"] = name if name in (device.get("profiles") or {}) else ""
+            self._save()
+
+    def last(self, address: str) -> dict | None:
+        with self.lock:
+            snapshot = (self._device(address) or {}).get("last")
+            return normalize_profile(snapshot) if snapshot else None
 
 def run_bt(*args: str, timeout: float = 8.0) -> str:
     try:
@@ -326,10 +669,15 @@ def open_rfcomm(address: str, hint: int = 0, use_cache: bool = True) -> Link | N
 # -- daemon -------------------------------------------------------------------
 
 class Daemon:
-    def __init__(self, demo: bool, address: str = "", channel: int = 0):
+    def __init__(self, demo: bool, address: str = "", channel: int = 0,
+                 notify: bool = True, osd: bool = True):
         self.demo = demo
         self.address = address
         self.channel = channel
+        self.notify = notify
+        self.osd_enabled = osd
+        self.profiles = ProfileStore(
+            CONFIG_DIR / ("demo-profiles.json" if demo else "profiles.json"))
         self.state = {
             "connected": False,
             "connecting": False,
@@ -352,6 +700,19 @@ class Daemon:
             "eqFitError": "",
             "eqRejected": False,
             "audioPlaying": False,
+            "codec": "",
+            "rssi": None,
+            "curveHz": [],
+            "curveDb": [],
+            "curveBaseDb": [],
+            "profileNames": [],
+            "activeProfile": "",
+            "profileAuto": True,
+            "profileStatus": "",
+            "exportJson": "",
+            "exportPath": "",
+            "backupPath": "",
+            "backupBusy": False,
             "diagnosticsPath": "",
             "error": "",
         }
@@ -378,6 +739,15 @@ class Daemon:
         self._custom_dirty = False
         self._audio_playing = False
         self._resend_timer: threading.Timer | None = None
+        # Profile persistence is debounced: dragging a slider sends dozens of
+        # state frames and each one must not rewrite profiles.json.
+        self._remember_timer: threading.Timer | None = None
+        self._applying_profile = False
+        self._pending_snapshot: dict | None = None
+        self._low_marks: dict[str, int] = {}
+        self._metrics_lock = threading.Lock()
+        self._metrics_at = 0.0
+        self._backup_busy = False
 
     # -- state -------------------------------------------------------------
 
@@ -391,6 +761,251 @@ class Daemon:
     def set_error(self, message: str) -> None:
         log(message)
         self.publish(error=message)
+
+    # -- profiles ----------------------------------------------------------
+
+    def _snapshot(self) -> dict:
+        group = self.state.get("group")
+        options = self.state.get("options") or {}
+        return normalize_profile({
+            "base": {
+                "group": group if isinstance(group, int) else -1,
+                "label": self._base_label(group),
+            },
+            "gains": self._last_user_bands,
+            "noise": self.state.get("noise") or "",
+            "options": {k: options.get(k) for k in PROFILE_OPTION_KEYS
+                        if options.get(k) is not None},
+            "master": self.state.get("master") or 0.0,
+        })
+
+    def _refresh_profile_state(self, **extra) -> None:
+        address = str(self.state.get("address") or self.address or "")
+        if not address:
+            self.publish(**extra)
+            return
+        info = self.profiles.state(address)
+        self.publish(**info, **extra)
+
+    def _remember(self, immediate: bool = False) -> None:
+        """Persist the current state for this device, debounced."""
+        if self.demo or self._applying_profile or not self.state.get("connected"):
+            return
+        if immediate:
+            self._remember_now()
+            return
+        if self._remember_timer:
+            self._remember_timer.cancel()
+        timer = threading.Timer(0.8, self._remember_now)
+        timer.daemon = True
+        self._remember_timer = timer
+        timer.start()
+
+    def _remember_now(self) -> None:
+        if self._remember_timer:
+            self._remember_timer.cancel()
+            self._remember_timer = None
+        if self.demo or self._applying_profile or not self.state.get("connected"):
+            return
+        address = str(self.state.get("address") or self.address or "")
+        if not address:
+            return
+        try:
+            self.profiles.remember(address, self.state.get("device") or "",
+                                   self._snapshot())
+            self._refresh_profile_state()
+        except (OSError, ValueError) as exc:
+            log(f"profile save: {exc}")
+
+    def _apply_snapshot(self, snapshot: dict) -> None:
+        snapshot = normalize_profile(snapshot)
+        if not self.state.get("connected"):
+            self._pending_snapshot = snapshot
+            return
+        self._applying_profile = True
+        try:
+            base = snapshot.get("base") or {}
+            group = base.get("group", -1)
+            current = self.state.get("group")
+            if isinstance(group, int) and group >= 0 and group != current:
+                label = self._base_label(group)
+                if self.demo:
+                    self.publish(preset=group if group < 5 else None,
+                                 group=group, eqBase=label)
+                else:
+                    frame = (race.build_set_eq(group) if group < 5
+                             else race.build_select_eq(group))
+                    self._send(frame, preset=group if group < 5 else None,
+                               group=group, eqBase=label)
+                    # Let the buds load the base's stored curve before layering
+                    # the live curve on top.
+                    time.sleep(0.45)
+            bands = snapshot.get("gains") or []
+            has_gains = any(abs(float(b.get("gain", 0.0))) > 0.001 for b in bands)
+            readable = (isinstance(group, int) and group >= 0
+                        and self._ensure_stock(group) is not None)
+            # Noise and the other settings first, the fragile realtime curve
+            # last: some setting writes make the buds reload their own EQ.
+            noise = snapshot.get("noise") or ""
+            if noise and noise != self.state.get("noise"):
+                self.set_noise(noise)
+            options = snapshot.get("options") or {}
+            for key, value in options.items():
+                setting = PROFILE_SETTING_BY_KEY.get(key)
+                if setting is not None and setting not in (race.SETTING_NOISE,
+                                                           race.SETTING_EQ):
+                    self.set_option(setting, int(value))
+            if has_gains or readable or self.demo:
+                # With a readable base, zero user bands still layer the base
+                # curve, so this is also how a flat profile restores the buds.
+                self.set_eq(bands, 0.0)
+            else:
+                # Never send a flat realtime curve when the factory tuning is
+                # unknown: that would erase the buds' own preset.
+                self._last_user_bands = [dict(b) for b in FLAT_BANDS]
+                self._custom_dirty = False
+                self._publish_curve(None, [])
+            log("profile applied")
+        except (OSError, ValueError, TypeError) as exc:
+            self.set_error(f"profile: {exc}")
+        finally:
+            self._applying_profile = False
+
+    def _maybe_apply_profile(self) -> None:
+        if self.demo or not self.state.get("connected"):
+            return
+        self._identity_done.wait(4.5)
+        address = str(self.state.get("address") or self.address or "")
+        if not address:
+            return
+        info = self.profiles.state(address)
+        pending = self._pending_snapshot
+        self._pending_snapshot = None
+        auto = info.get("profileAuto", True)
+        snapshot = pending
+        if snapshot is None and auto:
+            snapshot = self.profiles.last(address)
+        self._refresh_profile_state()
+        # An explicit load always wins, even when auto-apply is off.
+        if snapshot is not None and (pending is not None or auto):
+            log(f"auto-applying profile for {address}"
+                if pending is None else f"applying pending profile for {address}")
+            self._apply_snapshot(snapshot)
+
+    def _publish_curve(self, base, user: list[airoha_peq.Band] | None = None) -> None:
+        user = list(user or [])
+        try:
+            combined = stock_tuning.response_db(user, CURVE_HZ)
+            base_db = base.response_db(CURVE_HZ) if base is not None else []
+            if base_db:
+                combined = [a + b for a, b in zip(base_db, combined)]
+            ref = [v for f, v in zip(CURVE_HZ, combined) if 100.0 <= f <= 10000.0]
+            offset = sum(ref) / len(ref) if ref else 0.0
+            self.publish(
+                curveHz=[round(f, 1) for f in CURVE_HZ],
+                curveDb=[round(v - offset, 2) for v in combined],
+                curveBaseDb=([round(v - offset, 2) for v in base_db]
+                             if base_db else []),
+            )
+        except (ValueError, TypeError) as exc:
+            log(f"curve: {exc}")
+
+    # -- notifications / OSD ----------------------------------------------
+
+    def _notify(self, headline: str, body: str, urgency: str = "normal",
+                tag: str = "") -> None:
+        if not self.notify:
+            return
+        cmd = ["omarchy", "notification", "send", "--app-name", "FlyEQ",
+               "-u", urgency]
+        if tag:
+            cmd += ["-r", tag]
+        cmd += [headline, body]
+        if tag:
+            # Clicking the notification opens the same card the bar widget
+            # shows; notifications are a nudge, not a second control path.
+            cmd += ["--exec", "omarchy-shell", "iker.flyeq", "toggle"]
+        try:
+            subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+        except OSError:
+            try:
+                subprocess.Popen(["notify-send", "-a", "FlyEQ", headline, body],
+                                 stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, start_new_session=True)
+            except OSError:
+                pass
+
+    def _osd(self, message: str) -> None:
+        if not self.osd_enabled or self.demo:
+            return
+        try:
+            subprocess.Popen(
+                ["omarchy", "osd", "-i", "󱡏", "-m", message, "-d", "1400"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True)
+        except OSError:
+            pass
+
+    def _check_battery(self, battery: dict) -> None:
+        if self.demo or not battery:
+            return
+        for side in ("left", "right"):
+            try:
+                level = int(battery.get(side))
+            except (TypeError, ValueError):
+                continue
+            charging = bool(battery.get(f"{side}Charging"))
+            if charging:
+                self._low_marks.pop(side, None)
+                continue
+            mark = self._low_marks.get(side, 100)
+            if level <= 10 and mark > 10:
+                self._low_marks[side] = 10
+                label = "Left" if side == "left" else "Right"
+                self._notify("FlyEQ · low battery",
+                             f"{label} earbud at {level}%", "critical",
+                             f"flyeq-battery-{side}")
+            elif level <= 20 and mark > 20:
+                self._low_marks[side] = 20
+                label = "Left" if side == "left" else "Right"
+                self._notify("FlyEQ · battery",
+                             f"{label} earbud at {level}%", "normal",
+                             f"flyeq-battery-{side}")
+            elif level > 28 and mark <= 20:
+                self._low_marks.pop(side, None)
+
+    def _read_metrics(self) -> None:
+        if self.demo or not self.state.get("connected"):
+            return
+        now = time.monotonic()
+        with self._metrics_lock:
+            if now - self._metrics_at < 4.0:
+                return
+            self._metrics_at = now
+        address = str(self.state.get("address") or self.address or "")
+        codec = ""
+        try:
+            p = subprocess.run(["pactl", "list", "cards"], capture_output=True,
+                               text=True, timeout=2.0, check=False)
+            wanted = "bluez_card." + address.replace(":", "_").lower()
+            block = ""
+            for part in (p.stdout or "").split("\n\n"):
+                if wanted in part.lower():
+                    block = part
+                    break
+            m = re.search(r'api\.bluez5\.codec\s*=\s*"([^"]+)"', block)
+            if m:
+                codec = m.group(1).upper()
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        rssi = None
+        info = run_bt("info", address, timeout=2.0) if address else ""
+        m = re.search(r"RSSI:\s*(-?\d+)", info)
+        if m:
+            rssi = int(m.group(1))
+        if codec != self.state.get("codec") or rssi != self.state.get("rssi"):
+            self.publish(codec=codec, rssi=rssi)
 
     # -- read-only device identity / factory curves -----------------------
 
@@ -463,28 +1078,32 @@ class Daemon:
         self.publish(customSlots=slots)
         if slots:
             log(f"custom slots present: {', '.join(str(s + 1) for s in slots)}")
+        self._refresh_profile_state()
+        base = self._ensure_stock(self.state.get("group", -1))
+        self._publish_curve(base, [])
         self._identity_done.set()
 
     def save_diagnostics(self) -> None:
         """Write the current state, environment and the recent log to a file."""
+        names = [self.state.get("device") or "", self.state.get("modelName") or ""]
         payload = {
             "savedAt": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-            "state": self.state,
-            "stockSignature": self._stock_signature,
+            "redacted": True,
+            "state": redact_obj(self.state, names),
+            "stockSignature": redact_text(self._stock_signature, names),
             "customSlots": self.state.get("customSlots") or [],
-            "log": list(_log_lines),
+            "log": redact_obj(list(_log_lines), names),
         }
         try:
-            out_dir = os.path.join(os.path.expanduser("~"), ".cache", "flyeq")
-            os.makedirs(out_dir, exist_ok=True)
-            path = os.path.join(out_dir, time.strftime("diagnostics-%Y%m%d-%H%M%S.json"))
-            with open(path, "w", encoding="utf-8") as fh:
-                json.dump(payload, fh, indent=2, ensure_ascii=False)
+            out_dir = CACHE_DIR
+            out_dir.mkdir(parents=True, exist_ok=True)
+            path = out_dir / time.strftime("diagnostics-%Y%m%d-%H%M%S.json")
+            write_json_atomic(path, payload)
         except OSError as e:
             self.set_error(f"diagnostics: {e}")
             return
         log(f"diagnostics written to {path}")
-        self.publish(diagnosticsPath=path)
+        self.publish(diagnosticsPath=str(path))
 
     def _chip_verified(self) -> bool:
         return self.state.get("chip", "").startswith("AB157")
@@ -529,6 +1148,7 @@ class Daemon:
             self._audio_thread.start()
 
     def stop(self) -> None:
+        self._remember_now()
         self._quit = True
         self._want = False
         self._wake.set()
@@ -566,7 +1186,8 @@ class Daemon:
         self.link = link
         self.address = address
         self.publish(connected=True, connecting=False, device=name or address,
-                     address=address, transport="rfcomm", error="")
+                     address=address, transport="rfcomm", error="",
+                     **self.profiles.state(address))
         self._reader = threading.Thread(target=self._read_loop, args=(link,), name="reader", daemon=True)
         self._reader.start()
         # A fresh channel starts with device info + settings.
@@ -579,6 +1200,7 @@ class Daemon:
         # Identity/factory curves are read in the background so connecting
         # stays fast; both are read-only commands.
         threading.Thread(target=self._load_identity, name="identity", daemon=True).start()
+        threading.Thread(target=self._maybe_apply_profile, name="profile", daemon=True).start()
 
     def _read_loop(self, link: Link) -> None:
         sock = link.sock
@@ -599,6 +1221,7 @@ class Daemon:
                 battery = race.parse_battery(pkt)
                 if battery:
                     self.publish(battery=battery)
+                    self._check_battery(battery)
                 settings = race.parse_settings(pkt)
                 if settings:
                     got.add(pkt.cmd_id)
@@ -623,6 +1246,7 @@ class Daemon:
                         log("PEQ rejected by the earbuds (no audio playing?)")
                     self.publish(eqRejected=not ok)
         if self.link is link:
+            self._remember_now()
             self.link = None
         link.close()
         if self._want and not self._quit:
@@ -634,12 +1258,33 @@ class Daemon:
     # -- commands ----------------------------------------------------------
 
     def connect(self, address: str = "") -> None:
-        if address:
+        if self.demo:
+            self.publish(profileStatus="Demo mode does not use Bluetooth")
+            return
+        if address and address.upper() != (self.address or "").upper():
+            # Switching device means dropping the exclusive RACE channel
+            # before the supervisor opens the new one.
             self.address = address
+            if self.link:
+                link, self.link = self.link, None
+                link.close()
+                self.publish(connected=False, connecting=True, error="")
         self._want = True
         self._wake.set()
 
+    def reconnect(self) -> None:
+        if self.demo:
+            self.publish(profileStatus="Demo mode does not reconnect")
+            return
+        if self.link:
+            link, self.link = self.link, None
+            link.close()
+        self._want = True
+        self.publish(connected=False, connecting=True, error="")
+        self._wake.set()
+
     def disconnect(self) -> None:
+        self._remember_now()
         self._want = False
         if self.link:
             link, self.link = self.link, None
@@ -665,13 +1310,16 @@ class Daemon:
         if mode not in race.NOISE_BY_NAME:
             self.set_error(f"unknown noise mode {mode!r}")
             return
+        if not self._applying_profile:
+            self._osd(NOISE_LABELS.get(mode, mode))
         if self.demo:
             self.publish(noise=mode)
             return
         self._send(race.build_set_noise(mode), noise=mode)
+        self._remember()
 
     def _apply_eq(self, user: list[airoha_peq.Band], trim: float = 0.0
-                  ) -> tuple[list[airoha_peq.Band], float]:
+                  ) -> tuple[list[airoha_peq.Band], float, object]:
         """Fit factory base + user bands; without a base, send the user bands."""
         group = self.state.get("group")
         if not self.demo and self.link:
@@ -706,64 +1354,78 @@ class Daemon:
         if trim < 0:
             master = max(-12.0, master + trim)
         self._warm_fit[group] = fitted
-        return fitted, master
+        return fitted, master, base
 
     def set_preset(self, index: int) -> None:
         if index not in race.EQ_VALUES:
             self.set_error(f"unknown preset {index}")
             return
-        # A factory preset replaces the live custom curve, so the sliders go
-        # back to flat and the buds load the preset's own stored curve.
-        flat = [dict(b) for b in FLAT_BANDS]
-        self._last_user_bands = flat
-        self._custom_dirty = False
+        # Keep the user's curve. The buds load the preset's own stored curve
+        # when the base changes, so re-layer the live EQ on top after it.
         label = self._base_label(index)
         if self.demo:
-            self.publish(preset=index, group=index, eq=flat, master=0.0,
+            self.publish(preset=index, group=index, eq=self._last_user_bands,
                          eqBase=label, eqFitError="", eqRejected=False)
+            self._publish_curve(None, [airoha_peq.Band(hz=b["hz"], gain_db=b["gain"],
+                                                       q=b["q"])
+                                       for b in self._last_user_bands])
             return
         self._send(race.build_set_eq(index), preset=index, group=index,
-                   eq=flat, master=0.0, eqBase=label, eqFitError="",
+                   eq=self._last_user_bands, eqBase=label, eqFitError="",
                    eqRejected=False)
+        self._reapply_curve_later()
+        self._remember()
 
     def select_group(self, index: int) -> None:
         """Select a factory preset or a saved custom slot (0x0900)."""
         if not 0 <= index <= 4 + stock_tuning.SLOT_COUNT:
             self.set_error(f"unknown EQ group {index}")
             return
-        flat = [dict(b) for b in FLAT_BANDS]
-        self._last_user_bands = flat
-        self._custom_dirty = False
         label = self._base_label(index)
         if self.demo:
             self.publish(preset=index if index < 5 else None, group=index,
-                         eq=flat, master=0.0, eqBase=label, eqFitError="",
+                         eq=self._last_user_bands, eqBase=label, eqFitError="",
                          eqRejected=False)
+            self._publish_curve(None, [airoha_peq.Band(hz=b["hz"], gain_db=b["gain"],
+                                                       q=b["q"])
+                                       for b in self._last_user_bands])
             return
         self._send(race.build_select_eq(index),
                    preset=index if index < 5 else None, group=index,
-                   eq=flat, master=0.0, eqBase=label, eqFitError="",
+                   eq=self._last_user_bands, eqBase=label, eqFitError="",
                    eqRejected=False)
+        self._reapply_curve_later()
+        self._remember()
+
+    def _reapply_curve_later(self) -> None:
+        if not any(abs(float(b.get("gain", 0.0))) > 0.001
+                   for b in self._last_user_bands):
+            base = self._ensure_stock(self.state.get("group", -1))
+            self._publish_curve(base, [])
+            return
+        timer = threading.Timer(0.5, self._reapply_curve)
+        timer.daemon = True
+        timer.start()
+
+    def _reapply_curve(self) -> None:
+        if self._quit or not self.link or not self.state.get("connected"):
+            return
+        self.set_eq(self._last_user_bands, 0.0)
 
     def set_eq(self, bands: list[dict], master: float = 0.0) -> None:
-        clean = []
-        for b in bands[: airoha_peq.MAX_BANDS]:
-            clean.append({
-                "hz": clamp(float(b.get("hz", 1000)), 20.0, 20000.0),
-                "gain": clamp(float(b.get("gain", 0.0)), -12.0, 12.0),
-                "q": clamp(float(b.get("q", 2.0)), 0.3, 10.0),
-            })
-        if not clean:
-            clean = [dict(b) for b in FLAT_BANDS]
+        clean = _bands_on_grid(bands[: airoha_peq.MAX_BANDS])
         self._last_user_bands = clean
         self._custom_dirty = any(abs(b["gain"]) > 0.001 for b in clean)
         if self.demo:
-            self.publish(eq=clean, master=master, eqBase=self._base_label(self.state.get("group")),
+            self.publish(eq=clean, master=master,
+                         eqBase=self._base_label(self.state.get("group")),
                          eqFitError="", eqRejected=False)
+            self._publish_curve(None, [airoha_peq.Band(
+                hz=b["hz"], gain_db=b["gain"], q=b["q"]) for b in clean])
             return
         try:
             parsed = [airoha_peq.Band(hz=b["hz"], gain_db=b["gain"], q=b["q"]) for b in clean]
-            fitted, matched = self._apply_eq(parsed, min(0.0, master))
+            fitted, matched, base = self._apply_eq(parsed, min(0.0, master))
             airoha_peq.validate(fitted, matched)
             frame = race.build_peq_realtime(airoha_peq, fitted, matched)
         except ValueError as e:
@@ -775,7 +1437,9 @@ class Daemon:
         self.publish(eq=clean, master=matched,
                      eqBase=self._base_label(self.state.get("group")),
                      eqFitError=fit_error, eqRejected=False)
+        self._publish_curve(base, parsed)
         self._send(frame)
+        self._remember()
 
     def set_option(self, setting: int, value: int) -> None:
         if setting not in race.APPROVED_SETTINGS:
@@ -794,6 +1458,7 @@ class Daemon:
             self.publish(**changes)
             return
         self._send(race.build_set(setting, value), **changes)
+        self._remember()
 
     def _send(self, frame: bytes, **optimistic) -> None:
         if not self.link:
@@ -839,6 +1504,7 @@ class Daemon:
                 self.publish(audioPlaying=playing)
                 if playing:
                     self._schedule_resend()
+            self._read_metrics()
             time.sleep(2.0)
 
     def _schedule_resend(self) -> None:
@@ -884,13 +1550,216 @@ class Daemon:
         self.devices = items
         emit(event="devices", items=items)
 
+    # -- profiles / sharing / backup --------------------------------------
+
+    def _profile_address(self) -> str:
+        return str(self.state.get("address") or self.address or "")
+
+    def save_profile(self, name: str) -> None:
+        address = self._profile_address()
+        if not address:
+            self.set_error("Connect to the earbuds first.")
+            return
+        try:
+            saved = self.profiles.save(address, name, self._snapshot())
+        except (OSError, ValueError) as exc:
+            self.set_error(f"profile: {exc}")
+            return
+        self._refresh_profile_state(profileStatus=f"Saved “{saved}”")
+        log(f"profile saved: {saved}")
+
+    def load_profile(self, name: str) -> None:
+        address = self._profile_address()
+        if not address:
+            self.set_error("Connect to the earbuds first.")
+            return
+        snapshot = self.profiles.load(address, name)
+        if snapshot is None:
+            self.set_error(f"Profile “{name}” was not found.")
+            return
+        self._apply_snapshot(snapshot)
+        self._remember_now()
+        self._refresh_profile_state(profileStatus=f"Loaded “{name}”")
+
+    def delete_profile(self, name: str) -> None:
+        address = self._profile_address()
+        if not address:
+            self.set_error("Connect to the earbuds first.")
+            return
+        if not self.profiles.delete(address, name):
+            self.set_error(f"Profile “{name}” was not found.")
+            return
+        self._refresh_profile_state(profileStatus=f"Deleted “{name}”")
+
+    def set_profile_auto(self, enabled: bool) -> None:
+        address = self._profile_address()
+        if not address:
+            self.set_error("Connect to the earbuds first.")
+            return
+        self.profiles.set_auto(address, enabled)
+        self._refresh_profile_state(
+            profileStatus="Will re-apply on connect" if enabled else "Auto-apply off")
+
+    def export_profile(self, name: str = "") -> None:
+        address = self._profile_address()
+        if not address:
+            self.set_error("Connect to the earbuds first.")
+            return
+        snapshot = self._snapshot()
+        label = name
+        if name:
+            stored = self.profiles.load(address, name)
+            if stored is None:
+                self.set_error(f"Profile “{name}” was not found.")
+                return
+            snapshot = stored
+        else:
+            label = self.state.get("activeProfile") or "current"
+        code = encode_share(snapshot, label)
+        try:
+            EXPORT_DIR.mkdir(parents=True, exist_ok=True)
+            path = EXPORT_DIR / f"{_slug(label)}-{time.strftime('%Y%m%d-%H%M%S')}.txt"
+            path.write_text(code + "\n", encoding="utf-8")
+        except OSError as exc:
+            self.set_error(f"export: {exc}")
+            return
+        copied = self._copy_clipboard(code)
+        self.publish(exportJson=code, exportPath=str(path),
+                     profileStatus="Share code copied" if copied else "Share code exported")
+        log(f"profile exported: {path}")
+
+    def import_profile(self, text: str = "", name: str = "") -> None:
+        address = self._profile_address()
+        if not address:
+            self.set_error("Connect to the earbuds first.")
+            return
+        if not text:
+            text = self._paste_clipboard()
+            if not text:
+                self.set_error("The clipboard is empty.")
+                return
+        try:
+            imported, snapshot = decode_share(text)
+        except ValueError as exc:
+            self.set_error(str(exc))
+            return
+        label = name or imported
+        try:
+            saved = self.profiles.save(address, label, snapshot)
+        except (OSError, ValueError) as exc:
+            self.set_error(f"import: {exc}")
+            return
+        self._apply_snapshot(snapshot)
+        self._remember_now()
+        self._refresh_profile_state(
+            profileStatus=f"Imported “{saved}”", exportJson="")
+        log(f"profile imported: {saved}")
+
+    def copy_profile(self) -> None:
+        address = self._profile_address()
+        if not address:
+            self.set_error("Connect to the earbuds first.")
+            return
+        label = self.state.get("activeProfile") or "current"
+        code = encode_share(self._snapshot(), label)
+        copied = self._copy_clipboard(code)
+        self.publish(exportJson=code, exportPath="",
+                     profileStatus="Share code copied" if copied
+                     else "Could not copy; export a file instead")
+
+    def paste_profile(self) -> None:
+        self.import_profile()
+
+    @staticmethod
+    def _copy_clipboard(text: str) -> bool:
+        try:
+            p = subprocess.run(["wl-copy"], input=text, text=True, timeout=4.0,
+                               check=False)
+            return p.returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+
+    @staticmethod
+    def _paste_clipboard() -> str:
+        try:
+            p = subprocess.run(["wl-paste", "--no-newline"], capture_output=True,
+                               text=True, timeout=4.0, check=False)
+            return (p.stdout or "").strip() if p.returncode == 0 else ""
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
+
+    def backup_device(self) -> None:
+        if self.demo:
+            self.publish(profileStatus="Device backups need real earbuds")
+            return
+        if not self.state.get("connected"):
+            self.set_error("Connect to the earbuds first.")
+            return
+        if self._backup_busy:
+            self.set_error("A backup is already running.")
+            return
+        self._backup_busy = True
+        try:
+            self.publish(profileStatus="Reading device data…", backupPath="",
+                         backupBusy=True)
+            address = self._profile_address()
+            keys = [NVKEY_CHIP, NVKEY_FIRMWARE, NVKEY_NAME_DEFAULT, NVKEY_NAME_USER,
+                    stock_tuning.GROUP_LIST_NVKEY]
+            keys += [stock_tuning.STOCK_NVKEY_BASE + i for i in range(5)]
+            keys += [stock_tuning.SLOT_COEF_BASE + i
+                     for i in range(stock_tuning.SLOT_COUNT)]
+            values = {}
+            for key in keys:
+                data = self.read_nvkey(key)
+                values[f"0x{key:04X}"] = data.hex() if data is not None else None
+            payload = {
+                "format": "flyeq-backup",
+                "version": 1,
+                "savedAt": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                "address": address,
+                "device": self.state.get("device") or "",
+                "chip": self.state.get("chip") or "",
+                "firmware": self.state.get("firmware") or "",
+                "settings": self._snapshot(),
+                "options": self.state.get("options") or {},
+                "nvkeys": values,
+                "readOnly": True,
+            }
+            BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+            path = BACKUP_DIR / (
+                f"{_slug(self.state.get('modelName') or 'earbuds')}-"
+                f"{time.strftime('%Y%m%d-%H%M%S')}.json")
+            write_json_atomic(path, payload)
+        except OSError as exc:
+            self.set_error(f"backup: {exc}")
+            return
+        finally:
+            self._backup_busy = False
+            self.publish(backupBusy=False)
+        self.publish(backupPath=str(path), profileStatus="Read-only backup saved")
+        log(f"backup written: {path}")
+
     # -- demo --------------------------------------------------------------
 
     def _demo_up(self) -> None:
+        if not self.profiles.names("DEMO"):
+            for label, gains in (
+                ("Music", [3.0, 2.0, 0.0, -1.0, 0.0, 0.0, 1.0, 1.5, 0.0, -1.0]),
+                ("Podcast", [-2.0, -1.0, 0.0, 1.0, 2.0, 3.0, 2.0, 1.0, 0.0, -2.0]),
+                ("Commute", [4.0, 2.0, -1.0, -2.0, 0.0, 1.0, 0.0, -1.0, -2.0, -2.0]),
+            ):
+                bands = [{"hz": FLAT_BANDS[i]["hz"], "gain": gains[i], "q": 2.0}
+                         for i in range(10)]
+                self.profiles.save("DEMO", label, {
+                    "base": {"group": 3}, "gains": bands, "noise": "anc",
+                    "options": {"ancFilter": 2, "wind": 1, "windSensitivity": 1},
+                })
+            self.profiles.set_active("DEMO", "Music")
         self.publish(connected=True, connecting=False, device="FlyEQ Demo Buds",
-                     transport="demo", battery={"left": 86, "right": 82, "case": 74,
-                                                "leftCharging": False, "rightCharging": False,
-                                                "caseCharging": False, "lidOpen": False},
+                     address="DEMO", transport="demo",
+                     battery={"left": 86, "right": 82, "case": 74,
+                              "leftCharging": False, "rightCharging": False,
+                              "caseCharging": False, "lidOpen": False},
                      noise="anc", preset=3, group=3,
                      chip="AB1571AM_Earbuds", firmware="V310.1.705.59",
                      modelName="FlyEQ Demo Buds",
@@ -898,7 +1767,26 @@ class Daemon:
                               "wind": 1, "pressLeft": 75, "pressRight": 75,
                               "pressTiming": 32, "headTracking": 1,
                               "windSensitivity": 1, "endCall": 0, "conversation": 2},
-                     eqBase="hifi", customSlots=[0, 1])
+                     eqBase="hifi", customSlots=[0, 1],
+                     **self.profiles.state("DEMO"),
+                     profileStatus="Demo profiles")
+        snapshot = self.profiles.last("DEMO")
+        active = self.profiles.state("DEMO").get("activeProfile") or ""
+        if active:
+            snapshot = self.profiles.load("DEMO", active) or snapshot
+        if snapshot is not None:
+            group = (snapshot.get("base") or {}).get("group")
+            if isinstance(group, int) and group >= 0:
+                self.publish(preset=group if group < 5 else None, group=group,
+                             eqBase=self._base_label(group))
+            options = dict(self.state.get("options") or {})
+            options.update(snapshot.get("options") or {})
+            self.publish(options=options)
+            if snapshot.get("noise"):
+                self.publish(noise=snapshot["noise"])
+            self.set_eq(snapshot.get("gains") or [], 0.0)
+        else:
+            self._publish_curve(None, [])
 
     # -- stdin loop --------------------------------------------------------
 
@@ -933,12 +1821,40 @@ class Daemon:
             threading.Thread(target=self._load_identity, name="identity", daemon=True).start()
         elif name == "diagnostics":
             self.save_diagnostics()
+        elif name == "reconnect":
+            self.reconnect()
+        elif name == "profile-list":
+            self._refresh_profile_state()
+        elif name == "profile-save":
+            self.save_profile(str(cmd.get("name") or ""))
+        elif name == "profile-load":
+            self.load_profile(str(cmd.get("name") or ""))
+        elif name == "profile-delete":
+            self.delete_profile(str(cmd.get("name") or ""))
+        elif name == "profile-auto":
+            self.set_profile_auto(bool(cmd.get("enabled")))
+        elif name == "profile-export":
+            self.export_profile(str(cmd.get("name") or ""))
+        elif name == "profile-import":
+            self.import_profile(str(cmd.get("text") or ""),
+                                str(cmd.get("name") or ""))
+        elif name == "profile-copy":
+            self.copy_profile()
+        elif name == "profile-paste":
+            self.paste_profile()
+        elif name == "backup":
+            threading.Thread(target=self.backup_device, name="backup",
+                             daemon=True).start()
         elif name == "eq":
             bands = cmd.get("bands")
             if not isinstance(bands, list):
                 self.set_error("eq needs a bands list")
                 return
-            self.set_eq(bands, clamp(float(cmd.get("master", 0.0)), -12.0, 0.0))
+            try:
+                master = clamp(float(cmd.get("master", 0.0) or 0.0), -12.0, 0.0)
+            except (TypeError, ValueError):
+                master = 0.0
+            self.set_eq(bands, master)
         elif name == "flat":
             self.set_eq(FLAT_BANDS)
         elif name == "quit":
@@ -969,8 +1885,13 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--demo", action="store_true", help="fake earbuds, no Bluetooth")
     p.add_argument("--address", default="", help="Bluetooth address of the earbuds")
     p.add_argument("--channel", type=int, default=0, help="RFCOMM channel (auto if omitted)")
+    p.add_argument("--no-notify", action="store_true",
+                   help="do not send low-battery notifications")
+    p.add_argument("--no-osd", action="store_true",
+                   help="do not show OSD messages for noise changes")
     args = p.parse_args(argv)
-    Daemon(args.demo, args.address, args.channel).run()
+    Daemon(args.demo, args.address, args.channel,
+           notify=not args.no_notify, osd=not args.no_osd).run()
     return 0
 
 
