@@ -316,8 +316,9 @@ Item {
   Timer {
     id: eqAckTimer
     // If the helper never echoes (process died, link lost), unfreeze the
-    // slider instead of leaving every later move queued forever.
-    interval: 900
+    // slider instead of leaving every later move queued forever. Kept well
+    // above a slow frame so a healthy helper never gets a second frame queued.
+    interval: 2500
     onTriggered: {
       if (!root.eqInFlight)
         return
