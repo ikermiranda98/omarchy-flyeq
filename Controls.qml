@@ -26,6 +26,13 @@ Item {
   property var abSnapshot: null
   property bool abActive: false
   property bool localEdit: false
+  // Slider writes are gated: one EQ frame in flight at a time and only the
+  // newest curve is kept while it is out. Otherwise a slow first fit makes
+  // the earbuds replay every intermediate curve once the drag stops.
+  property bool eqPending: false
+  property bool eqInFlight: false
+  property int eqSeq: 0
+  property string lastEqSent: ""
 
   property var tr: strings
 
@@ -107,8 +114,30 @@ Item {
   Connections {
     target: root.backend
     function onStateReceived() {
-      root.localEdit = false
-      syncTimer.stop()
+      // The helper echoes the sequence number once it has fitted and sent the
+      // curve. Until then we keep the newest local value queued instead of
+      // overflowing the control channel.
+      if (root.eqInFlight && root.backend && root.backend.eqSeq >= root.eqSeq) {
+        root.eqInFlight = false
+        eqAckTimer.stop()
+      }
+      // Keep the sliders authoritative while a newer curve is still queued.
+      // Otherwise the echo of an older frame would pull them back mid-drag.
+      if (!root.eqInFlight && !root.eqPending) {
+        root.localEdit = false
+        syncTimer.stop()
+      }
+      if (!root.connected) {
+        root.eqPending = false
+        root.eqInFlight = false
+        root.lastEqSent = ""
+        root.localEdit = false
+        sendTimer.stop()
+        syncTimer.stop()
+        eqAckTimer.stop()
+      } else if (root.eqPending && !sendTimer.running) {
+        sendTimer.start()
+      }
     }
   }
 
@@ -137,16 +166,41 @@ Item {
   function pushEq() {
     if (!backend || !connected)
       return
+    if (gains.join(",") === lastEqSent) {
+      eqPending = false
+      return
+    }
+    if (eqInFlight) {
+      // Keep just this newest curve; the tick below sends it as soon as the
+      // helper acknowledges the frame already on the wire.
+      eqPending = true
+      if (!sendTimer.running)
+        sendTimer.start()
+      return
+    }
     var bands = []
     for (let i = 0; i < freqs.length; i++)
       bands.push({ "hz": freqs[i], "gain": gains[i], "q": 2 })
+    lastEqSent = gains.join(",")
+    eqPending = false
+    eqInFlight = true
+    eqSeq += 1
     localEdit = true
     syncTimer.restart()
-    backend.setEq(bands, 0)
+    eqAckTimer.restart()
+    backend.setEq(bands, 0, eqSeq)
   }
 
   function schedulePush() {
-    sendTimer.restart()
+    if (!backend || !connected)
+      return
+    eqPending = true
+    // The first move goes out immediately (that is what makes the slider feel
+    // attached to the sound); the timer then keeps only the latest value.
+    if (!sendTimer.running) {
+      pushEq()
+      sendTimer.start()
+    }
   }
 
   function beginEdit(index) {
@@ -165,7 +219,6 @@ Item {
     next[index] = Math.round(Math.max(-12, Math.min(12, Number(value) || 0)) * 10) / 10
     gains = next
     selectedBand = index
-    schedulePush()
   }
 
   function resetBand(index) {
@@ -192,6 +245,9 @@ Item {
     gains = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     abActive = false
     abSnapshot = null
+    eqPending = false
+    eqInFlight = false
+    lastEqSent = ""
     if (backend && connected) {
       localEdit = true
       syncTimer.restart()
@@ -243,8 +299,32 @@ Item {
 
   Timer {
     id: sendTimer
-    interval: 120
-    onTriggered: root.pushEq()
+    // Sends the newest pending curve at most ~16 times a second, and only
+    // when the previous frame has been acknowledged. Coalescing happens here,
+    // so no backlog of intermediate curves can build up.
+    interval: 60
+    repeat: true
+    onTriggered: {
+      if (!root.eqPending) {
+        stop()
+        return
+      }
+      root.pushEq()
+    }
+  }
+
+  Timer {
+    id: eqAckTimer
+    // If the helper never echoes (process died, link lost), unfreeze the
+    // slider instead of leaving every later move queued forever.
+    interval: 900
+    onTriggered: {
+      if (!root.eqInFlight)
+        return
+      root.eqInFlight = false
+      if (root.eqPending && !sendTimer.running)
+        sendTimer.start()
+    }
   }
 
   Timer {

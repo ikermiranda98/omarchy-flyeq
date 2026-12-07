@@ -175,10 +175,15 @@ Column {
               root.controls.beginEdit(band.index)
             }
             band.setFromY(mouse.y + band.trackTop - Style.space(4))
+            if (root.controls)
+              root.controls.schedulePush()
           }
           onPositionChanged: function(mouse) {
-            if (pressed)
+            if (pressed) {
               band.setFromY(mouse.y + band.trackTop - Style.space(4))
+              if (root.controls)
+                root.controls.schedulePush()
+            }
           }
           onReleased: {
             band.held = false
@@ -189,8 +194,10 @@ Column {
           }
           onCanceled: {
             band.held = false
-            if (root.controls)
+            if (root.controls) {
               root.controls.dragging = false
+              root.controls.pushEq()
+            }
           }
           onDoubleClicked: {
             if (root.controls)

@@ -36,6 +36,7 @@ Item {
   property string eqBase: ""
   property string eqFitError: ""
   property bool eqRejected: false
+  property int eqSeq: 0
   property bool audioPlaying: false
   property string codec: ""
   property int rssi: 0
@@ -52,6 +53,7 @@ Item {
   property bool backupBusy: false
   property string diagnosticsPath: ""
   property string error: ""
+  property string errorKind: ""
   property var devices: []
 
   // True while the helper should stay up. Set false only by shutdown/restart.
@@ -81,7 +83,7 @@ Item {
   function setPreset(index) { send({ "cmd": "preset", "index": index }) }
   function selectGroup(index) { send({ "cmd": "group", "index": index }) }
   function setOption(setting, value) { send({ "cmd": "option", "setting": setting, "value": value }) }
-  function setEq(bands, masterGain) { send({ "cmd": "eq", "bands": bands, "master": masterGain || 0 }) }
+  function setEq(bands, masterGain, seq) { send({ "cmd": "eq", "bands": bands, "master": masterGain || 0, "seq": seq || 0 }) }
   function flat() { send({ "cmd": "flat" }) }
   function reidentify() { send({ "cmd": "identity" }) }
   function saveDiagnostics() { send({ "cmd": "diagnostics" }) }
@@ -148,6 +150,8 @@ Item {
     root.eqBase = message.eqBase || ""
     root.eqFitError = message.eqFitError || ""
     root.eqRejected = !!message.eqRejected
+    if (message.eqSeq !== undefined)
+      root.eqSeq = Number(message.eqSeq) || 0
     root.audioPlaying = !!message.audioPlaying
     root.codec = message.codec || ""
     root.rssi = Number(message.rssi) || 0
@@ -164,6 +168,7 @@ Item {
     root.backupBusy = !!message.backupBusy
     root.diagnosticsPath = message.diagnosticsPath || ""
     root.error = message.error || ""
+    root.errorKind = message.errorKind || ""
     root.stateReceived()
   }
 

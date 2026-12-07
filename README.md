@@ -57,6 +57,19 @@ EQ coefficients come from [FlyEQ](https://github.com/janhurn9400/FlyEQ)
   `~/.cache/flyeq/diagnostics-*.json`, with MAC addresses, device names and
   `$HOME` redacted by default.
 
+## Using it with an iPhone (multipoint)
+
+The earbuds can stay connected to the iPhone and to the computer at the same
+time. FlyEQ talks to the buds over the RACE control channel, which is separate
+from audio, so iPhone playback keeps going while you move the sliders and the
+buds apply the curve to whatever they are playing.
+
+Only one app can hold the RACE channel. FlyCC keeps it open in the background
+on the phone, so close FlyCC on the iPhone before pressing **Connect** (or
+**Reconnect** if the card says the channel is busy). Closing FlyCC does not
+stop iPhone audio. If the channel is busy, FlyEQ says so and leaves the buds
+untouched; it never writes to the phone or drops the phone connection.
+
 ## Not implemented (deliberately)
 
 - Saving a curve into the four NVKEY slots (the macOS app's "Save"). The slots
@@ -75,15 +88,17 @@ EQ coefficients come from [FlyEQ](https://github.com/janhurn9400/FlyEQ)
   `flyeq1:` code instead.
 
 The equalizer still needs audio playing: with the DSP idle the buds answer
-`0x0E03 01` (refused) instead of `00` (applied). The card says so and retries
-automatically when the stream starts.
+`0x0E03 01` (refused) instead of `00` (applied). That includes audio streamed
+from the iPhone, so the phone can be the source while FlyEQ sets the curve.
+The card says so and retries automatically when the stream starts.
 
 ## Requirements
 
 - The earbuds paired and connected as audio. They show up in
   `bluetoothctl devices Paired`.
 - Flycc (or any other app holding the RACE channel) **closed on the phone**:
-  the control channel is exclusive.
+  the control channel is exclusive. The phone can stay connected for audio;
+  see [Using it with an iPhone](#using-it-with-an-iphone-multipoint).
 - `python3` on PATH. Only the standard library is used, no pip packages.
 
 ## Install

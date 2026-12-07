@@ -73,6 +73,12 @@ import stock_tuning  # noqa: E402
 
 VERSION = "2.0.0"
 SPP_UUID = "00000000-0000-0000-0099-aabbccddeeff"
+# Shown when another app (normally FlyCC on an Android phone or an iPhone)
+# still holds the Airoha control channel. It is the one thing that blocks
+# FlyEQ while the buds are also connected to a phone for audio.
+BUSY_CHANNEL = (
+    "The Airoha control channel is busy. Close FlyCC on the phone (iPhone or "
+    "Android), then press Reconnect. Audio from the phone can keep playing.")
 SPP_UUID16 = "00001101-0000-1000-8000-00805f9b34fb"
 CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "flyeq"
 CACHE_FILE = CACHE_DIR / "rfcomm.json"
@@ -665,9 +671,7 @@ def open_rfcomm(address: str, hint: int = 0, use_cache: bool = True) -> Link | N
         if link:
             return link
     if advertised:
-        raise RuntimeError(
-            "The Airoha control channel is busy. Close Flycc on the phone "
-            "(or turn off its Bluetooth), then try again.")
+        raise RuntimeError(BUSY_CHANNEL)
 
     for channel in range(1, 31):
         if channel in ordered:
@@ -727,6 +731,7 @@ class Daemon:
             "backupBusy": False,
             "diagnosticsPath": "",
             "error": "",
+            "errorKind": "",
         }
         self.devices: list[dict] = []
         self.link: Link | None = None
@@ -772,7 +777,7 @@ class Daemon:
 
     def set_error(self, message: str) -> None:
         log(message)
-        self.publish(error=message)
+        self.publish(error=message, errorKind="")
 
     # -- profiles ----------------------------------------------------------
 
@@ -1175,30 +1180,32 @@ class Daemon:
             self._wake.clear()
 
     def _attempt(self) -> None:
-        self.publish(connecting=True, error="")
+        self.publish(connecting=True, error="", errorKind="")
         found = find_race_device(self.address)
         if not found:
             self.list_devices()
             self.publish(connecting=False,
-                         error="No single Airoha device found. Pick one from the list below, or pair the earbuds first.")
+                         error="No single Airoha device found. Pick one from the list below, or pair the earbuds first.",
+                         errorKind="no-device")
             self._want = False
             return
         address, name = found
         try:
             link = open_rfcomm(address, self.channel)
         except RuntimeError as e:
-            self.publish(connecting=False, error=str(e))
+            self.publish(connecting=False, error=str(e),
+                         errorKind="busy-control")
             self._want = False
             return
         if link is None:
-            self.publish(connecting=False,
-                         error="Could not open the RACE channel. Close Flycc on the phone and try again.")
+            self.publish(connecting=False, error=BUSY_CHANNEL,
+                         errorKind="busy-control")
             self._want = False
             return
         self.link = link
         self.address = address
         self.publish(connected=True, connecting=False, device=name or address,
-                     address=address, transport="rfcomm", error="",
+                     address=address, transport="rfcomm", error="", errorKind="",
                      **self.profiles.state(address))
         self._reader = threading.Thread(target=self._read_loop, args=(link,), name="reader", daemon=True)
         self._reader.start()
@@ -1263,9 +1270,9 @@ class Daemon:
         link.close()
         if self._want and not self._quit:
             self.publish(connected=False, connecting=False,
-                         error="Connection lost. Reconnecting…")
+                         error="Connection lost. Reconnecting…", errorKind="")
         else:
-            self.publish(connected=False, connecting=False, error="")
+            self.publish(connected=False, connecting=False, error="", errorKind="")
 
     # -- commands ----------------------------------------------------------
 
@@ -1280,7 +1287,8 @@ class Daemon:
             if self.link:
                 link, self.link = self.link, None
                 link.close()
-                self.publish(connected=False, connecting=True, error="")
+                self.publish(connected=False, connecting=True, error="",
+                             errorKind="")
         self._want = True
         self._wake.set()
 
@@ -1292,7 +1300,7 @@ class Daemon:
             link, self.link = self.link, None
             link.close()
         self._want = True
-        self.publish(connected=False, connecting=True, error="")
+        self.publish(connected=False, connecting=True, error="", errorKind="")
         self._wake.set()
 
     def disconnect(self) -> None:
@@ -1301,7 +1309,7 @@ class Daemon:
         if self.link:
             link, self.link = self.link, None
             link.close()
-        self.publish(connected=False, connecting=False, error="")
+        self.publish(connected=False, connecting=False, error="", errorKind="")
 
     def status(self) -> None:
         if self.demo:
@@ -1424,12 +1432,13 @@ class Daemon:
             return
         self.set_eq(self._last_user_bands, 0.0)
 
-    def set_eq(self, bands: list[dict], master: float = 0.0) -> None:
+    def set_eq(self, bands: list[dict], master: float = 0.0,
+               seq: int = 0) -> None:
         clean = _bands_on_grid(bands[: airoha_peq.MAX_BANDS])
         self._last_user_bands = clean
         self._custom_dirty = any(abs(b["gain"]) > 0.001 for b in clean)
         if self.demo:
-            self.publish(eq=clean, master=master,
+            self.publish(eq=clean, master=master, eqSeq=seq,
                          eqBase=self._base_label(self.state.get("group")),
                          eqFitError="", eqRejected=False)
             self._publish_curve(None, [airoha_peq.Band(
@@ -1446,7 +1455,7 @@ class Daemon:
         fit_error = ""
         if self._chip_verified() and self._ensure_stock(self.state.get("group", -1)) is None:
             fit_error = "factory-curve-unreadable"
-        self.publish(eq=clean, master=matched,
+        self.publish(eq=clean, master=matched, eqSeq=seq,
                      eqBase=self._base_label(self.state.get("group")),
                      eqFitError=fit_error, eqRejected=False)
         self._publish_curve(base, parsed)
@@ -1870,7 +1879,11 @@ class Daemon:
                 master = clamp(float(cmd.get("master", 0.0) or 0.0), -12.0, 0.0)
             except (TypeError, ValueError):
                 master = 0.0
-            self.set_eq(bands, master)
+            try:
+                seq = int(cmd.get("seq") or 0)
+            except (TypeError, ValueError):
+                seq = 0
+            self.set_eq(bands, master, seq)
         elif name == "flat":
             self.set_eq(FLAT_BANDS)
         elif name == "quit":

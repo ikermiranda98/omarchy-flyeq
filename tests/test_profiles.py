@@ -208,5 +208,23 @@ class MetricsTests(unittest.TestCase):
         self.assertEqual(daemon.state["codec"], "AAC")
 
 
+class EqSequenceTests(unittest.TestCase):
+    def test_the_echo_carries_the_sequence_number(self):
+        daemon = flyeqd.Daemon(demo=True, notify=False, osd=False)
+        with mock.patch.object(daemon, "publish") as publish:
+            daemon.set_eq([{"hz": 1000, "gain": 3, "q": 2}], 0.0, 7)
+        echoed = [call.kwargs.get("eqSeq") for call in publish.call_args_list
+                  if "eqSeq" in call.kwargs]
+        self.assertEqual(echoed, [7])
+
+    def test_handle_passes_the_sequence_through(self):
+        daemon = flyeqd.Daemon(demo=True, notify=False, osd=False)
+        with mock.patch.object(daemon, "set_eq") as set_eq:
+            daemon.handle({"cmd": "eq", "seq": "5",
+                           "bands": [{"hz": 1000, "gain": 3, "q": 2}]})
+        set_eq.assert_called_once()
+        self.assertEqual(set_eq.call_args.args[2], 5)
+
+
 if __name__ == "__main__":
     unittest.main()

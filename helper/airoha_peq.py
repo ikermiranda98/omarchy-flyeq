@@ -17,6 +17,9 @@ from __future__ import annotations
 
 import math
 import struct
+import threading
+from array import array
+from collections import OrderedDict
 from dataclasses import dataclass
 
 TWO_PI = 6.283185307179586
@@ -177,17 +180,63 @@ def _multiply(p, b):
             [bi[f] * pr[f] + br[f] * pi[f] for f in range(n)])
 
 
+def _multiply_peak(p, b, fs: float):
+    """``_multiply`` and the peak of the result in one pass.
+
+    The arithmetic is kept in the same order as ``_multiply`` and ``_peak``
+    so the returned coefficients are bit-identical to the scanned version.
+    """
+    pr, pi = p
+    br, bi = b
+    n = min(len(pr), int(fs * 0.5))
+    re = [0.0] * n
+    im = [0.0] * n
+    best = 0.0
+    for f in range(n):
+        rr = br[f] * pr[f] + -(bi[f] * pi[f])
+        ii = bi[f] * pr[f] + br[f] * pi[f]
+        re[f] = rr
+        im[f] = ii
+        sq = rr * rr + ii * ii
+        if sq > best:
+            best = sq
+    return (re, im), math.sqrt(best)
+
+
 def _peak(r, fs: float) -> float:
     best = 0.0
-    half = fs * 0.5
     re, im = r
-    f = 0
-    while half > f:
-        m = abs(math.sqrt(re[f] * re[f] + im[f] * im[f]))
-        if m > best:
-            best = m
-        f += 1
-    return best
+    for f in range(min(len(re), int(fs * 0.5))):
+        sq = re[f] * re[f] + im[f] * im[f]
+        if sq > best:
+            best = sq
+    return math.sqrt(best)
+
+
+_response_cache: "OrderedDict[tuple, tuple]" = OrderedDict()
+_response_lock = threading.Lock()
+# During a drag nine of ten bands keep their coefficients, so caching their
+# responses avoids the expensive per-hertz scan for every unchanged band.
+# 24 entries is enough for both rates of the ten live bands.
+_RESPONSE_CACHE_MAX = 24
+
+
+def _cached_response(coef, fs: float):
+    """``(re, im, peak)`` for one filter at ``fs``, memoised on its coefficients."""
+    key = (fs, coef)
+    with _response_lock:
+        hit = _response_cache.get(key)
+        if hit is not None:
+            _response_cache.move_to_end(key)
+            return hit
+    re, im = _response(coef, fs)
+    value = (array("d", re), array("d", im), _peak((re, im), fs))
+    with _response_lock:
+        _response_cache[key] = value
+        _response_cache.move_to_end(key)
+        while len(_response_cache) > _RESPONSE_CACHE_MAX:
+            _response_cache.popitem(last=False)
+    return value
 
 
 class _BionicSort:
@@ -335,13 +384,16 @@ def coefficients_raw(fs: float, bands: list[tuple[float, float, float]], master_
         a2 = (1.0 - d1) / den
         if _largest_pole(a1, a2) > 1.0:
             return -10 - i, None
-        coef.append((b0, a1, b2, a1, a2))
+        section = (b0, a1, b2, a1, a2)
+        coef.append(section)
         recs.append((i, gain_db))
-        resp.append(_response(coef[-1], fs))
-    prod = resp[0]
+        resp.append(_cached_response(section, fs))
+    # Combined response and its peak in one pass; the per-band peaks come
+    # free with each cached response.
+    prod = (resp[0][0], resp[0][1])
+    peak = resp[0][2]
     for k in range(1, n):
-        prod = _multiply(prod, resp[k])
-    peak = _peak(prod, fs)
+        prod, peak = _multiply_peak(prod, (resp[k][0], resp[k][1]), fs)
     peak_db = math.log10(peak) * 20.0
     scale = 1.0 if peak < 4.0 else peak * 0.25
     order = _sorted_order(recs)
@@ -352,19 +404,21 @@ def coefficients_raw(fs: float, bands: list[tuple[float, float, float]], master_
     m = _numerator_max(scoef[0])
     d = scale * m * HEADROOM
     inv = 1.0 / d
-    if inv * _peak(sresp[0], fs) > 4.0:
+    if inv * sresp[0][2] > 4.0:
         m = 1.0 if m < 1.0 else m
         d = m * scale * HEADROOM
         inv = 1.0 / d
     out.append(_quantize(scoef[0], d))
     cum = 1.0 * m
-    prod = sresp[0]
+    prod = (sresp[0][0], sresp[0][1])
+    prefix_peak = sresp[0][2]
     for k in range(1, n):
         m = _numerator_max(scoef[k])
-        prod = _multiply(prod, sresp[k])
+        prod, prefix_peak = _multiply_peak(
+            prod, (sresp[k][0], sresp[k][1]), fs)
         prev = inv
         inv = prev * (1.0 / m)
-        if inv * _peak(prod, fs) > 4.0:
+        if inv * prefix_peak > 4.0:
             m = 1.0 if m < 1.0 else m
             inv = prev * (1.0 / m)
         out.append(_quantize(scoef[k], m))
